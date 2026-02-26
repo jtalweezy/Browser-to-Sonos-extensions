@@ -1,0 +1,13 @@
+services:
+  companion-server:
+    build: .
+    ports:
+      - "3000:3000"
+      - "8000:8000"
+      - "8765:8765"
+    environment:
+      - WS_PORT=8765
+      - HTTP_STREAM_PORT=8000
+      - API_PORT=3000
+    network_mode: host
+    restart: unless-stopped

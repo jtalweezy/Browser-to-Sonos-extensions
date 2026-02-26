@@ -1,0 +1,33 @@
+---
+description: Sonos UPnP/AV protocol patterns
+globs: companion-server/**/sonos/**
+alwaysApply: false
+---
+
+# Sonos Adapter Conventions
+
+## Discovery
+
+- Use SSDP multicast to 239.255.255.250:1900
+- Search target: urn:schemas-upnp-org:device:ZonePlayer:1
+- Parse LOCATION header from responses to get device XML URL
+- Fetch device_description.xml to get room name and service URLs
+
+## Control (SOAP)
+
+- POST to http://{ip}:1400/MediaRenderer/AVTransport/Control
+- Header: soapaction: "urn:schemas-upnp-org:service:AVTransport:1#{Action}"
+- Header: Content-Type: text/xml; charset="utf-8"
+- Booleans: 1 for true, 0 for false
+- InstanceID is always 0
+
+## SetAVTransportURI
+
+- Use x-rincon-mp3radio://{httpUrl} for stream URLs
+- Call Play() after SetAVTransportURI to start playback
+- Target coordinator device when in a group
+
+## Reference
+
+- See BROWSER_TO_SONOS_TECHNICAL_REPORT.md for full protocol details
+- See source_research_materials/ for SOAP examples

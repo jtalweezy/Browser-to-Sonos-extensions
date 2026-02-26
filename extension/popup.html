@@ -1,0 +1,26 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>Browser to Sonos</title>
+  <link rel="stylesheet" href="popup.css">
+</head>
+<body>
+  <div class="container">
+    <h1>Browser to Sonos</h1>
+    <p id="status" class="status idle">Idle</p>
+    <div class="buttons">
+      <button id="startBtn">Start streaming</button>
+      <button id="stopBtn" disabled>Stop streaming</button>
+    </div>
+    <div class="devices-section">
+      <h2>Devices</h2>
+      <button id="refreshDevices">Refresh</button>
+      <div id="deviceList"></div>
+      <button id="streamToSelected" disabled>Stream to selected</button>
+    </div>
+    <p id="error" class="error"></p>
+  </div>
+  <script src="popup.js"></script>
+</body>
+</html>

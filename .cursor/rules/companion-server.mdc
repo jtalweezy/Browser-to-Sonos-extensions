@@ -1,0 +1,34 @@
+---
+description: Node.js/TypeScript conventions for companion server
+globs: companion-server/**/*.ts, companion-server/**/*.js
+alwaysApply: false
+---
+
+# Companion Server Conventions
+
+## Structure
+
+- Use TypeScript with strict mode
+- Organize by feature: adapters/, api/, transcoder/, discovery/
+- Each protocol adapter lives in its own directory (e.g., adapters/sonos/)
+
+## Protocol Adapter Pattern
+
+Each adapter implements:
+
+- `discover(): Promise<Device[]>` - Find devices on network
+- `connect(streamUrl: string, deviceIds: string[]): Promise<void>`
+- `play(): Promise<void>`
+- `pause(): Promise<void>`
+- `disconnect(): Promise<void>`
+
+## Docker Compatibility
+
+- Read config from environment variables (ports, log level)
+- Do not hardcode localhost; use 0.0.0.0 for HTTP/WebSocket bind when serving to LAN
+- Log to stdout for Docker log capture
+
+## Error Handling
+
+- Use try/catch with explicit error logging
+- Propagate errors with context; avoid swallowing exceptions

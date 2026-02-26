@@ -1,0 +1,26 @@
+---
+description: Docker build and compose conventions
+globs: "**/Dockerfile*", "**/docker-compose*"
+alwaysApply: false
+---
+
+# Docker Conventions
+
+## Dockerfile
+
+- Use multi-stage builds: build stage for npm install/compile, runtime stage minimal
+- Base: node:20-alpine with ffmpeg for transcoding
+- Copy only production dependencies to final stage
+- Include HEALTHCHECK instruction
+
+## docker-compose.yml (Development)
+
+- Bind mount source for live reload (e.g., ./src:/app/src)
+- Expose WebSocket (8765) and HTTP stream (8000) ports
+- Use network_mode: host for LAN device discovery, or bridge with published ports
+- Set environment variables for config
+
+## docker-compose.prod.yml
+
+- No bind mounts; use built image
+- Minimal environment; no debug flags

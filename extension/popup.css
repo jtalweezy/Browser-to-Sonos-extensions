@@ -1,0 +1,79 @@
+.container {
+  width: 320px;
+  padding: 12px;
+  font-family: system-ui, sans-serif;
+}
+
+h1 {
+  font-size: 16px;
+  margin: 0 0 8px 0;
+}
+
+h2 {
+  font-size: 14px;
+  margin: 12px 0 6px 0;
+}
+
+.status {
+  font-size: 12px;
+  margin-bottom: 8px;
+}
+
+.status.idle {
+  color: #666;
+}
+
+.status.streaming {
+  color: #0a0;
+}
+
+.status.error {
+  color: #c00;
+}
+
+.buttons {
+  margin-bottom: 12px;
+}
+
+.buttons button {
+  margin-right: 8px;
+  padding: 6px 12px;
+  cursor: pointer;
+}
+
+button:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.devices-section button {
+  margin: 4px 4px 4px 0;
+  padding: 4px 8px;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+#deviceList {
+  max-height: 120px;
+  overflow-y: auto;
+  margin: 8px 0;
+  border: 1px solid #ccc;
+  padding: 4px;
+}
+
+.device-item {
+  display: flex;
+  align-items: center;
+  padding: 4px 0;
+  font-size: 12px;
+}
+
+.device-item input {
+  margin-right: 8px;
+}
+
+.error {
+  font-size: 11px;
+  color: #c00;
+  margin-top: 8px;
+}

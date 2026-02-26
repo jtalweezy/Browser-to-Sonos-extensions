@@ -1,0 +1,29 @@
+---
+description: Core coding standards for the project
+alwaysApply: true
+---
+
+# General Coding Standards
+
+## Character Set
+
+- Do not use emojis or non-standard Unicode characters in code or documentation
+- Use ASCII-only for maximum portability between languages and systems
+
+## Code Quality
+
+- Prefer simple, maintainable solutions over complex ones
+- Extract reusable logic into well-named functions or modules
+- Keep functions focused; avoid deep nesting
+
+## Memory and Performance
+
+- Optimize memory usage for ported code and transcoding pipelines
+- Use streams over loading entire files into memory when possible
+- Release resources (connections, file handles) explicitly when done
+
+## Portability
+
+- Code should be easily transferrable between languages and platforms
+- Avoid platform-specific assumptions unless explicitly required
+- Document any platform-specific behavior
