@@ -17,6 +17,7 @@ jobs:
         with:
           node-version: '20'
           cache: 'npm'
+          cache-dependency-path: companion-server/package-lock.json
 
       - name: Install dependencies
         working-directory: companion-server
@@ -36,6 +37,7 @@ jobs:
         with:
           node-version: '20'
           cache: 'npm'
+          cache-dependency-path: companion-server/package-lock.json
 
       - name: Install dependencies
         working-directory: companion-server

@@ -77,3 +77,10 @@ button:disabled {
   color: #c00;
   margin-top: 8px;
 }
+
+.retry-btn {
+  margin-top: 8px;
+  padding: 6px 12px;
+  font-size: 12px;
+  cursor: pointer;
+}

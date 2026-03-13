@@ -1,10 +1,7 @@
 services:
   companion-server:
     build: .
-    ports:
-      - "3000:3000"
-      - "8000:8000"
-      - "8765:8765"
+    # ports are not needed with network_mode: host (container shares host network)
     environment:
       - WS_PORT=8765
       - HTTP_STREAM_PORT=8000

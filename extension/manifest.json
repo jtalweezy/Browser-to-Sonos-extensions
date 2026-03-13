@@ -4,7 +4,7 @@
   "version": "0.1.0",
   "description": "Stream browser tab audio to Sonos and other speakers",
   "permissions": ["tabCapture", "activeTab", "storage", "offscreen", "tabs"],
-  "host_permissions": ["http://127.0.0.1/*", "http://localhost/*"],
+  "host_permissions": ["http://127.0.0.1/*", "http://localhost/*", "ws://127.0.0.1/*", "ws://localhost/*"],
   "action": {
     "default_popup": "popup.html",
     "default_title": "Browser to Sonos"

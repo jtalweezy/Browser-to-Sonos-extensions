@@ -5,6 +5,7 @@
   "main": "dist/index.js",
   "scripts": {
     "build": "tsc",
+    "predev": "node scripts/kill-ports.js",
     "dev": "ts-node-dev --respawn src/index.ts",
     "start": "node dist/index.js",
     "lint": "eslint src",

@@ -1,4 +1,14 @@
 import * as http from 'http';
+import { streamLog } from './debug-logger';
+
+const MP3_SILENCE_FRAME = Buffer.from([
+  0xff, 0xfb, 0x90, 0x64, 0x00, 0x0f, 0xf0, 0x00, 0x00, 0x69, 0x00, 0x00,
+  0x00, 0x08, 0x00, 0x00, 0x0d, 0x20, 0x00, 0x00, 0x01, 0x00, 0x00, 0x01,
+  0xa4, 0x00, 0x00, 0x00, 0x20, 0x00, 0x00, 0x34, 0x80, 0x00, 0x00, 0x04,
+  ...Array(381).fill(0x55)
+]);
+
+const FAKE_CONTENT_LENGTH = 1073741824;
 
 export class StreamServer {
   private server: http.Server | null = null;
@@ -12,21 +22,45 @@ export class StreamServer {
   start(): Promise<number> {
     return new Promise((resolve) => {
       this.server = http.createServer((req, res) => {
-        if (req.url === '/stream.mp3' && req.method === 'GET') {
-          res.writeHead(200, {
-            'Content-Type': 'audio/mpeg',
-            'Transfer-Encoding': 'chunked',
-            'Cache-Control': 'no-cache'
-          });
-          this.clients.push(res);
-          req.on('close', () => {
-            const idx = this.clients.indexOf(res);
-            if (idx >= 0) this.clients.splice(idx, 1);
-          });
-        } else {
-          res.writeHead(404);
-          res.end();
+        if (req.url === '/stream.mp3') {
+          const clientIp = req.socket.remoteAddress || 'unknown';
+          const rangeInfo = req.headers.range ? ` Range: ${req.headers.range}` : '';
+          streamLog(`${req.method} from ${clientIp}${rangeInfo}`);
+          if (req.method === 'HEAD') {
+            res.writeHead(200, {
+              'Content-Type': 'audio/mpeg',
+              'Content-Length': FAKE_CONTENT_LENGTH,
+              'Cache-Control': 'no-cache',
+              'Accept-Ranges': 'bytes'
+            });
+            res.end();
+            return;
+          }
+          if (req.method === 'GET') {
+            // Live stream: ignore Range. Sonos may send Range: bytes=X-; returning 416
+            // causes 402. Always stream from start.
+            const headers: Record<string, string> = {
+              'Content-Type': 'audio/mpeg',
+              'Cache-Control': 'no-cache',
+              'Accept-Ranges': 'bytes'
+            };
+            headers['icy-name'] = 'Browser to Sonos';
+            const initialFrames = 75;
+            headers['Content-Length'] = String(FAKE_CONTENT_LENGTH);
+            res.writeHead(200, headers);
+            for (let i = 0; i < initialFrames; i++) {
+              res.write(MP3_SILENCE_FRAME);
+            }
+            this.clients.push(res);
+            req.on('close', () => {
+              const idx = this.clients.indexOf(res);
+              if (idx >= 0) this.clients.splice(idx, 1);
+            });
+            return;
+          }
         }
+        res.writeHead(404);
+        res.end();
       });
 
       this.server.listen(this.port, '0.0.0.0', () => {

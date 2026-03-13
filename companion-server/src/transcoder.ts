@@ -1,10 +1,27 @@
 import { spawn } from 'child_process';
 import { PassThrough } from 'stream';
 
-export function createTranscoder(): { input: PassThrough; output: NodeJS.ReadableStream } {
-  const input = new PassThrough();
+const INPUT_BUFFER_KB = 128;
 
-  const ffmpeg = spawn('ffmpeg', [
+function getFfmpegPath(): string {
+  return process.env.FFMPEG_PATH || 'ffmpeg';
+}
+
+export async function checkFfmpegAvailable(): Promise<boolean> {
+  return new Promise((resolve) => {
+    const ffmpeg = spawn(getFfmpegPath(), ['-version'], { stdio: 'ignore' });
+    ffmpeg.on('error', () => resolve(false));
+    ffmpeg.on('close', (code) => resolve(code === 0));
+  });
+}
+
+export function createTranscoder(): { input: PassThrough; output: NodeJS.ReadableStream } {
+  const input = new PassThrough({ highWaterMark: INPUT_BUFFER_KB * 1024 });
+  const ffmpegPath = getFfmpegPath();
+
+  const ffmpeg = spawn(ffmpegPath, [
+    '-fflags', '+nobuffer',
+    '-f', 'webm',
     '-i', 'pipe:0',
     '-f', 'mp3',
     '-acodec', 'libmp3lame',
@@ -19,11 +36,14 @@ export function createTranscoder(): { input: PassThrough; output: NodeJS.Readabl
   input.pipe(ffmpeg.stdin);
 
   ffmpeg.stderr?.on('data', () => {
-    // Suppress ffmpeg stderr for cleaner logs
+    // Suppress stderr; errors surface via handleTranscoderError
   });
 
-  ffmpeg.on('error', (err) => {
-    input.emit('error', err);
+  ffmpeg.on('error', (err: NodeJS.ErrnoException) => {
+    const msg = err.code === 'ENOENT'
+      ? 'FFmpeg not found. Install FFmpeg and add to PATH, or set FFMPEG_PATH env var.'
+      : err.message;
+    input.emit('error', new Error(msg));
   });
 
   return { input, output: ffmpeg.stdout! };
