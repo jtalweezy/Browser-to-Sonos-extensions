@@ -35,6 +35,8 @@ The server will start on:
 |----------|---------|-------------|
 | WS_PORT | 8765 | WebSocket port for extension audio input |
 | HTTP_STREAM_PORT | 8000 | HTTP port for audio stream (Sonos fetches from here) |
+| STREAM_MAX_CLIENTS | 8 | Maximum concurrent stream listeners; further GETs get 503 |
+| STREAM_SLOW_CLIENT_TIMEOUT_MS | 1500 | Grace period before a listener that cannot keep up is disconnected |
 | API_PORT | 3000 | REST API port |
 
 ## API Reference
