@@ -6,5 +6,15 @@ services:
       - WS_PORT=8765
       - HTTP_STREAM_PORT=8000
       - API_PORT=3000
+      # Per-install WebSocket secret; read it with:
+      #   docker compose exec companion-server cat /data/ws-token
+      - COMPANION_TOKEN_FILE=/data/ws-token
+      # Optional: restrict to your extension, e.g. chrome-extension://<extension-id>
+      - COMPANION_ALLOWED_ORIGIN=${COMPANION_ALLOWED_ORIGIN:-}
+    volumes:
+      - companion-data:/data
     network_mode: host
     restart: unless-stopped
+
+volumes:
+  companion-data:

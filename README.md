@@ -36,6 +36,17 @@ The server will start on:
 | WS_PORT | 8765 | WebSocket port for extension audio input |
 | HTTP_STREAM_PORT | 8000 | HTTP port for audio stream (Sonos fetches from here) |
 | API_PORT | 3000 | REST API port |
+| COMPANION_WS_TOKEN | (unset) | Shared secret the extension must send to open the audio WebSocket. If unset, a random per-install token is created in COMPANION_TOKEN_FILE |
+| COMPANION_TOKEN_FILE | ~/.browser-to-sonos/ws-token | Where the generated token is stored (owner-only permissions) |
+| COMPANION_ALLOWED_ORIGIN | (unset) | Comma-separated Origins allowed on the WebSocket, e.g. `chrome-extension://<extension-id>`. If unset, any `chrome-extension://` origin is accepted (the token is still required) |
+| COMPANION_MAX_WS_CLIENTS | 2 | Maximum concurrent capture sockets (and FFmpeg processes) |
+
+### Connecting the extension
+
+The audio WebSocket listens on 127.0.0.1 only, so the extension and the companion server must run on the same computer. Each connection must carry the server token and come from an allowed extension Origin; otherwise it is rejected before FFmpeg is started.
+
+1. Start the server and read the token from the token file (Docker: `docker compose exec companion-server cat /data/ws-token`).
+2. Paste it into "Server token" in the extension popup. The popup also shows the extension origin to use for COMPANION_ALLOWED_ORIGIN.
 
 ## API Reference
 
