@@ -6,5 +6,8 @@ services:
       - WS_PORT=8765
       - HTTP_STREAM_PORT=8000
       - API_PORT=3000
+      # Shared secret the extension sends to the control API. Set it in .env or the shell;
+      # when empty, the server generates one per run and prints it to the console.
+      - COMPANION_API_TOKEN=${COMPANION_API_TOKEN:-}
     network_mode: host
     restart: unless-stopped

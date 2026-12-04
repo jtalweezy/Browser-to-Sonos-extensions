@@ -25,9 +25,16 @@ docker compose up
 ```
 
 The server will start on:
-- API: http://localhost:3000
-- WebSocket: ws://localhost:8765
-- HTTP stream: http://localhost:8000/stream.mp3
+- API: http://127.0.0.1:3000 (loopback only, requires the API token)
+- WebSocket: ws://127.0.0.1:8765 (loopback only)
+- HTTP stream: http://<LAN IP>:8000/stream.mp3 (all interfaces, so speakers can fetch it)
+
+### API token
+
+The control API requires a shared secret, `COMPANION_API_TOKEN`. Set it to a long random
+value (for example in `companion-server/.env`, which is git-ignored) and paste the same value
+into the "Companion API token" field in the extension popup. If it is not set, the server
+generates a random token on each start and prints it to the console.
 
 ## Configuration
 
@@ -36,15 +43,21 @@ The server will start on:
 | WS_PORT | 8765 | WebSocket port for extension audio input |
 | HTTP_STREAM_PORT | 8000 | HTTP port for audio stream (Sonos fetches from here) |
 | API_PORT | 3000 | REST API port |
+| COMPANION_API_TOKEN | generated per run | Shared secret for the REST API |
 
 ## API Reference
 
+Every request must send `Authorization: Bearer <COMPANION_API_TOKEN>`. Requests without
+it receive 401. The API sends no CORS headers, so web pages cannot read or drive it.
+
 | Endpoint | Method | Description |
 |----------|--------|-------------|
+| /api/health | GET | Server and FFmpeg status |
 | /api/devices | GET | List discovered Sonos and UniFi Play devices |
 | /api/stream/start | POST | Start streaming to devices; body: `{ "deviceIds": ["id1", "id2"] }` |
 | /api/stream/stop | POST | Stop streaming |
 | /api/stream/status | GET | Current stream status and connected devices |
+| /api/debug/logs | GET | Recent debug log lines; optional `?tail=N` |
 
 ## Development
 
