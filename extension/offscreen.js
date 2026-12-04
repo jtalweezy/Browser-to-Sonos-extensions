@@ -4,12 +4,13 @@ let mediaRecorder = null;
 let stream = null;
 let ws = null;
 let reconnectTimeout = null;
+let wsToken = null;
 
 chrome.runtime.sendMessage({ action: 'offscreenReady' });
 
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (msg.action === 'captureAudio') {
-    startCapture(msg.streamId);
+    startCapture(msg.streamId, msg.wsToken);
     sendResponse({ ok: true });
   }
   if (msg.action === 'stopCapture') {
@@ -39,7 +40,11 @@ function connectWebSocket() {
       resolve(ws);
       return;
     }
-    ws = new WebSocket(WS_URL);
+    if (!wsToken) {
+      reject(new Error('No server token'));
+      return;
+    }
+    ws = new WebSocket(`${WS_URL}/?token=${encodeURIComponent(wsToken)}`);
     ws.binaryType = 'arraybuffer';
     ws.onopen = () => resolve(ws);
     ws.onerror = () => {
@@ -53,7 +58,8 @@ function connectWebSocket() {
   });
 }
 
-async function startCapture(streamId) {
+async function startCapture(streamId, token) {
+  wsToken = token || null;
   try {
     await connectWebSocket();
     stream = await navigator.mediaDevices.getUserMedia({
@@ -93,6 +99,7 @@ function stopCapture() {
     stream = null;
   }
   mediaRecorder = null;
+  wsToken = null;
   if (ws) {
     ws.close();
     ws = null;
