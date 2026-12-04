@@ -3,7 +3,11 @@ import * as http from 'http';
 import { Device } from '../../types';
 import { DeviceAdapter } from '../types';
 import { sonosLog, sonosError } from '../../debug-logger';
+import { readBody } from '../../http-body';
 
+// Responses come from whatever host answered discovery; large ZoneGroupState
+// documents are tens of kilobytes.
+const MAX_RESPONSE_BYTES = 1024 * 1024;
 const SSDP_MULTICAST = '239.255.255.250';
 const SSDP_PORT = 1900;
 const SONOS_SEARCH_TARGET = 'urn:schemas-upnp-org:device:ZonePlayer:1';
@@ -106,15 +110,16 @@ export class SonosAdapter implements DeviceAdapter {
       };
 
       const req = http.request(options, (res) => {
-        let data = '';
-        res.on('data', (chunk) => { data += chunk; });
-        res.on('end', () => {
+        readBody(res, MAX_RESPONSE_BYTES).then((data) => {
           if (res.statusCode && res.statusCode >= 200 && res.statusCode < 300) {
             const match = data.match(/<CurrentZoneName>([^<]*)<\/CurrentZoneName>/);
             resolve(match ? match[1].trim() || null : null);
           } else {
             resolve(null);
           }
+        }, () => {
+          req.destroy();
+          resolve(null);
         });
       });
       req.on('error', () => resolve(null));
@@ -130,15 +135,16 @@ export class SonosAdapter implements DeviceAdapter {
   private async fetchRoomNameFromStatus(ip: string): Promise<string | null> {
     return new Promise((resolve) => {
       const req = http.get(`http://${ip}:1400/status/info`, (res) => {
-        let data = '';
-        res.on('data', (chunk) => { data += chunk; });
-        res.on('end', () => {
+        readBody(res, MAX_RESPONSE_BYTES).then((data) => {
           try {
             const info = JSON.parse(data);
             resolve(info.roomName || info.playerName || info.zoneName || null);
           } catch {
             resolve(null);
           }
+        }, () => {
+          req.destroy();
+          resolve(null);
         });
       });
       req.on('error', () => resolve(null));
@@ -241,9 +247,7 @@ export class SonosAdapter implements DeviceAdapter {
       };
 
       const req = http.request(options, (res) => {
-        let data = '';
-        res.on('data', (chunk) => { data += chunk; });
-        res.on('end', () => {
+        readBody(res, MAX_RESPONSE_BYTES).then((data) => {
           if (res.statusCode && res.statusCode >= 200 && res.statusCode < 300) {
             const m = data.match(/<ZoneGroupState>([\s\S]*?)<\/ZoneGroupState>/);
             let xml = m ? m[1] : null;
@@ -254,6 +258,9 @@ export class SonosAdapter implements DeviceAdapter {
           } else {
             resolve(null);
           }
+        }, () => {
+          req.destroy();
+          resolve(null);
         });
       });
       req.on('error', () => resolve(null));
@@ -421,15 +428,16 @@ export class SonosAdapter implements DeviceAdapter {
       };
 
       const req = http.request(options, (res) => {
-        let data = '';
-        res.on('data', (chunk) => { data += chunk; });
-        res.on('end', () => {
+        readBody(res, MAX_RESPONSE_BYTES).then((data) => {
           if (res.statusCode && res.statusCode >= 200 && res.statusCode < 300) {
             const m = data.match(/<CurrentTransportState>([^<]+)<\/CurrentTransportState>/);
             resolve(m ? m[1].trim() : null);
           } else {
             resolve(null);
           }
+        }, () => {
+          req.destroy();
+          resolve(null);
         });
       });
       req.on('error', () => resolve(null));
@@ -469,9 +477,7 @@ export class SonosAdapter implements DeviceAdapter {
       };
 
       const req = http.request(options, (res) => {
-        let data = '';
-        res.on('data', (chunk) => { data += chunk; });
-        res.on('end', () => {
+        readBody(res, MAX_RESPONSE_BYTES).then((data) => {
           if (res.statusCode && res.statusCode >= 200 && res.statusCode < 300) {
             const uri = (data.match(/<CurrentURI>([^<]*)<\/CurrentURI>/) || [])[1] || '';
             const nrTracks = (data.match(/<NrTracks>([^<]*)<\/NrTracks>/) || [])[1] || '';
@@ -480,6 +486,9 @@ export class SonosAdapter implements DeviceAdapter {
           } else {
             resolve(null);
           }
+        }, () => {
+          req.destroy();
+          resolve(null);
         });
       });
       req.on('error', () => resolve(null));
@@ -582,9 +591,7 @@ export class SonosAdapter implements DeviceAdapter {
       };
 
       const req = http.request(options, (res) => {
-        let data = '';
-        res.on('data', (chunk) => { data += chunk; });
-        res.on('end', () => {
+        readBody(res, MAX_RESPONSE_BYTES).then((data) => {
           if (res.statusCode && res.statusCode >= 200 && res.statusCode < 300) {
             resolve();
           } else {
@@ -592,6 +599,10 @@ export class SonosAdapter implements DeviceAdapter {
             sonosError(msg);
             reject(new Error(msg));
           }
+        }, (err: Error) => {
+          req.destroy();
+          sonosError(`SOAP ${action} response from ${ip} failed: ${err.message}`);
+          reject(err);
         });
       });
 

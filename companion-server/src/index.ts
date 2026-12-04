@@ -8,10 +8,13 @@ import { UnifiAdapter } from './adapters/unifi/unifi-adapter';
 import { Device, StreamStatus } from './types';
 import { DeviceAdapter } from './adapters/types';
 import { streamLog, websocketLog, transcoderLog, getLogsRaw } from './debug-logger';
+import { readBody, BodyTooLargeError } from './http-body';
 
 const WS_PORT = parseInt(process.env.WS_PORT || '8765', 10);
 const HTTP_STREAM_PORT = parseInt(process.env.HTTP_STREAM_PORT || '8000', 10);
 const API_PORT = parseInt(process.env.API_PORT || '3000', 10);
+// A device id is "ip:port"; 8 KiB holds hundreds of them.
+const MAX_START_BODY_BYTES = 8192;
 
 const adapters: DeviceAdapter[] = [
   new SonosAdapter(),
@@ -190,9 +193,7 @@ function setupApi(): void {
     }
 
     if (path === '/api/stream/start' && req.method === 'POST') {
-      let body = '';
-      req.on('data', (chunk) => { body += chunk; });
-      req.on('end', async () => {
+      readBody(req, MAX_START_BODY_BYTES).then(async (body) => {
         let responded = false;
         const sendResponse = (code: number, data: object) => {
           if (responded) return;
@@ -247,6 +248,17 @@ function setupApi(): void {
           const msg = err instanceof Error ? err.message : String(err);
           streamLog(`start error: ${msg}`);
           sendResponse(500, { error: msg });
+        }
+      }, (err: Error) => {
+        // Closing the connection stops the client from sending the rest of an oversized body.
+        res.setHeader('Connection', 'close');
+        if (err instanceof BodyTooLargeError) {
+          streamLog(`start rejected: request body over ${MAX_START_BODY_BYTES} bytes`);
+          res.writeHead(413);
+          res.end(JSON.stringify({ error: `Request body exceeds ${MAX_START_BODY_BYTES} bytes` }));
+        } else {
+          res.writeHead(400);
+          res.end(JSON.stringify({ error: 'Invalid request body' }));
         }
       });
       return;
