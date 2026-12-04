@@ -7,7 +7,7 @@ import { SonosAdapter } from './adapters/sonos/sonos-adapter';
 import { UnifiAdapter } from './adapters/unifi/unifi-adapter';
 import { Device, StreamStatus } from './types';
 import { DeviceAdapter } from './adapters/types';
-import { streamLog, websocketLog, transcoderLog, getLogsRaw } from './debug-logger';
+import { streamLog, websocketLog, transcoderLog, getLogsRaw, redactStreamToken } from './debug-logger';
 
 const WS_PORT = parseInt(process.env.WS_PORT || '8765', 10);
 const HTTP_STREAM_PORT = parseInt(process.env.HTTP_STREAM_PORT || '8000', 10);
@@ -141,6 +141,7 @@ function setupWebSocket(): void {
               }
               streamUrl = null;
               connectedDeviceIds = [];
+              streamServer?.rotateAuthorizedPath();
               console.log('[stream] Disconnected Sonos (no WebSocket client after grace period)');
             }
           }, SONOS_DISCONNECT_GRACE_MS);
@@ -160,6 +161,25 @@ function setupWebSocket(): void {
       }
     }
   });
+}
+
+function isLoopbackAddress(address: string | undefined): boolean {
+  if (!address) return false;
+  const normalized = address.startsWith('::ffff:') ? address.slice('::ffff:'.length) : address;
+  return normalized === '::1' || normalized.startsWith('127.');
+}
+
+/**
+ * Whoever calls /api/stream/start decides which device is handed the secret
+ * stream URL. Only accept it from this machine, and not from a web page (whose
+ * requests carry an http(s) Origin), so LAN hosts and websites cannot direct
+ * the stream to a device they control.
+ */
+function isTrustedControlRequest(req: http.IncomingMessage): boolean {
+  if (!isLoopbackAddress(req.socket.remoteAddress)) return false;
+  const origin = req.headers.origin;
+  if (origin === undefined) return true;
+  return /^(chrome|moz|safari-web)-extension:\/\//.test(origin);
 }
 
 function setupApi(): void {
@@ -190,6 +210,12 @@ function setupApi(): void {
     }
 
     if (path === '/api/stream/start' && req.method === 'POST') {
+      if (!isTrustedControlRequest(req)) {
+        streamLog(`start rejected: untrusted caller ${req.socket.remoteAddress || 'unknown'}`);
+        res.writeHead(403);
+        res.end(JSON.stringify({ error: 'Stream control is only allowed from the local extension' }));
+        return;
+      }
       let body = '';
       req.on('data', (chunk) => { body += chunk; });
       req.on('end', async () => {
@@ -218,9 +244,9 @@ function setupApi(): void {
           }
 
           const streamHost = getStreamHostForDevices(deviceIds);
-          streamUrl = `http://${streamHost}:${HTTP_STREAM_PORT}/stream.mp3`;
+          streamUrl = `http://${streamHost}:${HTTP_STREAM_PORT}${streamServer.rotateAuthorizedPath()}`;
           const coordinatorIps = deviceIds.map((id) => id.split(':')[0]).join(', ');
-          console.log(`[stream/start] deviceIds=${deviceIds.join(',')} streamUrl=${streamUrl} (Sonos will connect from ${coordinatorIps})`);
+          console.log(`[stream/start] deviceIds=${deviceIds.join(',')} streamUrl=${redactStreamToken(streamUrl)} (Sonos will connect from ${coordinatorIps})`);
           const deviceSubnet = deviceIds[0]?.split(':')[0]?.split('.').slice(0, 3).join('.') || '';
           const hostSubnet = streamHost.split('.').slice(0, 3).join('.');
           if (deviceSubnet && hostSubnet !== deviceSubnet) {
@@ -242,9 +268,9 @@ function setupApi(): void {
             }
           }
 
-          sendResponse(200, { streamUrl, deviceIds });
+          sendResponse(200, { deviceIds });
         } catch (err) {
-          const msg = err instanceof Error ? err.message : String(err);
+          const msg = redactStreamToken(err instanceof Error ? err.message : String(err));
           streamLog(`start error: ${msg}`);
           sendResponse(500, { error: msg });
         }
@@ -262,6 +288,7 @@ function setupApi(): void {
       }
       streamUrl = null;
       connectedDeviceIds = [];
+      streamServer?.rotateAuthorizedPath();
       res.writeHead(200);
       res.end(JSON.stringify({ stopped: true }));
       return;
@@ -288,7 +315,6 @@ function setupApi(): void {
       const status: StreamStatus = {
         active: !!streamUrl,
         capturing: wsClientCount > 0,
-        streamUrl: streamUrl || undefined,
         connectedDevices: []
       };
       if (connectedDeviceIds.length > 0) {
@@ -321,7 +347,8 @@ async function main(): Promise<void> {
   setupWebSocket();
   setupApi();
   const streamHost = getStreamHost();
-  console.log(`Companion server ready. Stream URL: http://${streamHost}:${HTTP_STREAM_PORT}/stream.mp3`);
+  // Printed only to the local console; the API and debug log never expose it.
+  console.log(`Companion server ready. Stream URL: http://${streamHost}:${HTTP_STREAM_PORT}${streamServer?.getAuthorizedPath() ?? ''}`);
   const ffmpegOk = await checkFfmpegAvailable();
   if (!ffmpegOk) {
     console.warn('[Startup] FFmpeg not found. Streaming will fail. Install FFmpeg and add to PATH, or set FFMPEG_PATH env var.');

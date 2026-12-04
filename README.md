@@ -27,7 +27,7 @@ docker compose up
 The server will start on:
 - API: http://localhost:3000
 - WebSocket: ws://localhost:8765
-- HTTP stream: http://localhost:8000/stream.mp3
+- HTTP stream: http://localhost:8000/stream/<token>.mp3 (the token is random, is handed only to the selected speakers, and is replaced each time streaming starts or stops; the startup token is printed to the server console as "Stream URL". Any other path returns 404)
 
 ## Configuration
 
@@ -42,7 +42,7 @@ The server will start on:
 | Endpoint | Method | Description |
 |----------|--------|-------------|
 | /api/devices | GET | List discovered Sonos and UniFi Play devices |
-| /api/stream/start | POST | Start streaming to devices; body: `{ "deviceIds": ["id1", "id2"] }` |
+| /api/stream/start | POST | Start streaming to devices; body: `{ "deviceIds": ["id1", "id2"] }`. Accepted only from this machine and not from web pages |
 | /api/stream/stop | POST | Stop streaming |
 | /api/stream/status | GET | Current stream status and connected devices |
 

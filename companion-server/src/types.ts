@@ -9,6 +9,5 @@ export interface Device {
 export interface StreamStatus {
   active: boolean;
   capturing: boolean;
-  streamUrl?: string;
   connectedDevices: Device[];
 }
