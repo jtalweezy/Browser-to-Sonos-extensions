@@ -94,6 +94,14 @@ export function sonosError(message: string): void {
   console.error(`[Sonos] ${message}`);
 }
 
+/**
+ * Console only: not kept in the buffer served by /api/debug/logs, so device
+ * response bodies stay in server logs and are not returned to API clients.
+ */
+export function sonosDetail(message: string): void {
+  console.error(`[Sonos] ${message}`);
+}
+
 export function websocketLog(message: string): void {
   append('websocket', message);
   console.log(`[WebSocket] ${message}`);
