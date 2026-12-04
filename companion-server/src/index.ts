@@ -8,6 +8,7 @@ import { UnifiAdapter } from './adapters/unifi/unifi-adapter';
 import { Device, StreamStatus } from './types';
 import { DeviceAdapter } from './adapters/types';
 import { streamLog, websocketLog, transcoderLog, getLogsRaw } from './debug-logger';
+import { readBoundedRequestBody, BodyTooLargeError } from './bounded-http';
 
 const WS_PORT = parseInt(process.env.WS_PORT || '8765', 10);
 const HTTP_STREAM_PORT = parseInt(process.env.HTTP_STREAM_PORT || '8000', 10);
@@ -190,65 +191,75 @@ function setupApi(): void {
     }
 
     if (path === '/api/stream/start' && req.method === 'POST') {
-      let body = '';
-      req.on('data', (chunk) => { body += chunk; });
-      req.on('end', async () => {
-        let responded = false;
-        const sendResponse = (code: number, data: object) => {
-          if (responded) return;
-          responded = true;
-          res.writeHead(code);
-          res.end(JSON.stringify(data));
-        };
-        try {
-          const { deviceIds } = JSON.parse(body || '{}');
-          if (!Array.isArray(deviceIds) || deviceIds.length === 0) {
-            sendResponse(400, { error: 'deviceIds required' });
-            return;
-          }
-
-          if (!streamServer) {
-            sendResponse(503, { error: 'Stream server not ready' });
-            return;
-          }
-          if (wsClientCount === 0) {
-            streamLog('start rejected: no WebSocket client. Click Start streaming first.');
-            sendResponse(503, { error: 'Start streaming first. Click "Start streaming" in the extension, then "Stream to selected".' });
-            return;
-          }
-
-          const streamHost = getStreamHostForDevices(deviceIds);
-          streamUrl = `http://${streamHost}:${HTTP_STREAM_PORT}/stream.mp3`;
-          const coordinatorIps = deviceIds.map((id) => id.split(':')[0]).join(', ');
-          console.log(`[stream/start] deviceIds=${deviceIds.join(',')} streamUrl=${streamUrl} (Sonos will connect from ${coordinatorIps})`);
-          const deviceSubnet = deviceIds[0]?.split(':')[0]?.split('.').slice(0, 3).join('.') || '';
-          const hostSubnet = streamHost.split('.').slice(0, 3).join('.');
-          if (deviceSubnet && hostSubnet !== deviceSubnet) {
-            streamLog(`start Stream host ${streamHost} on different subnet than Sonos (${deviceSubnet}.x). Set STREAM_HOST`);
-          }
-          if (streamHost === 'localhost' || streamHost === '127.0.0.1') {
-            streamLog('start Stream host is localhost. Sonos cannot reach it. Set STREAM_HOST to LAN IP');
-          }
-
-          connectedDeviceIds = deviceIds;
-          for (const adapter of adapters) {
-            const adapterDevices = (await adapter.discover()).filter((d) =>
-              deviceIds.includes(d.id)
-            );
-            if (adapterDevices.length > 0) {
-              const ids = adapterDevices.map((d) => d.id);
-              await adapter.connect(streamUrl, ids);
-              await adapter.play();
-            }
-          }
-
-          sendResponse(200, { streamUrl, deviceIds });
-        } catch (err) {
-          const msg = err instanceof Error ? err.message : String(err);
-          streamLog(`start error: ${msg}`);
-          sendResponse(500, { error: msg });
+      let body: string;
+      try {
+        body = await readBoundedRequestBody(req);
+      } catch (err) {
+        if (err instanceof BodyTooLargeError) {
+          res.setHeader('Connection', 'close');
+          res.writeHead(413);
+          res.end(JSON.stringify({ error: 'Request body too large' }), () => req.destroy());
+        } else {
+          req.destroy();
         }
-      });
+        return;
+      }
+
+      let responded = false;
+      const sendResponse = (code: number, data: object) => {
+        if (responded) return;
+        responded = true;
+        res.writeHead(code);
+        res.end(JSON.stringify(data));
+      };
+      try {
+        const { deviceIds } = JSON.parse(body || '{}');
+        if (!Array.isArray(deviceIds) || deviceIds.length === 0) {
+          sendResponse(400, { error: 'deviceIds required' });
+          return;
+        }
+
+        if (!streamServer) {
+          sendResponse(503, { error: 'Stream server not ready' });
+          return;
+        }
+        if (wsClientCount === 0) {
+          streamLog('start rejected: no WebSocket client. Click Start streaming first.');
+          sendResponse(503, { error: 'Start streaming first. Click "Start streaming" in the extension, then "Stream to selected".' });
+          return;
+        }
+
+        const streamHost = getStreamHostForDevices(deviceIds);
+        streamUrl = `http://${streamHost}:${HTTP_STREAM_PORT}/stream.mp3`;
+        const coordinatorIps = deviceIds.map((id) => id.split(':')[0]).join(', ');
+        console.log(`[stream/start] deviceIds=${deviceIds.join(',')} streamUrl=${streamUrl} (Sonos will connect from ${coordinatorIps})`);
+        const deviceSubnet = deviceIds[0]?.split(':')[0]?.split('.').slice(0, 3).join('.') || '';
+        const hostSubnet = streamHost.split('.').slice(0, 3).join('.');
+        if (deviceSubnet && hostSubnet !== deviceSubnet) {
+          streamLog(`start Stream host ${streamHost} on different subnet than Sonos (${deviceSubnet}.x). Set STREAM_HOST`);
+        }
+        if (streamHost === 'localhost' || streamHost === '127.0.0.1') {
+          streamLog('start Stream host is localhost. Sonos cannot reach it. Set STREAM_HOST to LAN IP');
+        }
+
+        connectedDeviceIds = deviceIds;
+        for (const adapter of adapters) {
+          const adapterDevices = (await adapter.discover()).filter((d) =>
+            deviceIds.includes(d.id)
+          );
+          if (adapterDevices.length > 0) {
+            const ids = adapterDevices.map((d) => d.id);
+            await adapter.connect(streamUrl, ids);
+            await adapter.play();
+          }
+        }
+
+        sendResponse(200, { streamUrl, deviceIds });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        streamLog(`start error: ${msg}`);
+        sendResponse(500, { error: msg });
+      }
       return;
     }
 

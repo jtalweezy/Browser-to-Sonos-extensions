@@ -3,10 +3,13 @@ import * as http from 'http';
 import { Device } from '../../types';
 import { DeviceAdapter } from '../types';
 import { sonosLog, sonosError } from '../../debug-logger';
+import { boundedRequest, BoundedResponse } from '../../bounded-http';
 
 const SSDP_MULTICAST = '239.255.255.250';
 const SSDP_PORT = 1900;
 const SONOS_SEARCH_TARGET = 'urn:schemas-upnp-org:device:ZonePlayer:1';
+const SONOS_HTTP_PORT = 1400;
+const MAX_DISCOVERED_DEVICES = 64;
 
 interface SonosDeviceInfo {
   ip: string;
@@ -22,6 +25,7 @@ export class SonosAdapter implements DeviceAdapter {
     return new Promise((resolve) => {
       const client = dgram.createSocket('udp4');
       const devices: Map<string, Device> = new Map();
+      const pending: Set<string> = new Set();
       const timeout = setTimeout(() => {
         client.close();
         resolve(Array.from(devices.values()));
@@ -37,15 +41,28 @@ export class SonosAdapter implements DeviceAdapter {
         ''
       ].join('\r\n');
 
-      client.on('message', async (msg) => {
+      client.on('message', async (msg, rinfo) => {
         const str = msg.toString();
         const locationMatch = str.match(/LOCATION:\s*(.+)/i);
         if (!locationMatch) return;
-        const location = locationMatch[1].trim();
-        const url = new URL(location);
+        let url: URL;
+        try {
+          url = new URL(locationMatch[1].trim());
+        } catch {
+          return;
+        }
+        if (url.protocol !== 'http:') return;
         const ip = url.hostname;
+        // Only contact the host that actually answered; otherwise any peer
+        // could point the room-name lookup at an arbitrary address.
+        if (ip !== rinfo.address) {
+          sonosLog(`Ignoring SSDP reply from ${rinfo.address} with LOCATION host ${ip}`);
+          return;
+        }
         const key = `${ip}:${url.port || 1400}`;
-        if (devices.has(key)) return;
+        if (pending.has(key)) return;
+        if (pending.size >= MAX_DISCOVERED_DEVICES) return;
+        pending.add(key);
 
         try {
           const room = await this.fetchRoomName(ip);
@@ -92,61 +109,68 @@ export class SonosAdapter implements DeviceAdapter {
       '</s:Envelope>'
     ].join('');
 
-    return new Promise((resolve) => {
-      const options: http.RequestOptions = {
-        hostname: ip,
-        port: 1400,
-        path: '/DeviceProperties/Control',
-        method: 'POST',
-        headers: {
-          'Content-Type': 'text/xml; charset="utf-8"',
-          'SOAPAction': `"${serviceType}#GetZoneAttributes"`,
-          'Content-Length': Buffer.byteLength(envelope)
-        }
-      };
-
-      const req = http.request(options, (res) => {
-        let data = '';
-        res.on('data', (chunk) => { data += chunk; });
-        res.on('end', () => {
-          if (res.statusCode && res.statusCode >= 200 && res.statusCode < 300) {
-            const match = data.match(/<CurrentZoneName>([^<]*)<\/CurrentZoneName>/);
-            resolve(match ? match[1].trim() || null : null);
-          } else {
-            resolve(null);
-          }
-        });
-      });
-      req.on('error', () => resolve(null));
-      req.setTimeout(3000, () => {
-        req.destroy();
-        resolve(null);
-      });
-      req.write(envelope);
-      req.end();
-    });
+    const res = await this.postSoapOrNull(ip, '/DeviceProperties/Control', serviceType, 'GetZoneAttributes', envelope, 3000);
+    if (!res) return null;
+    const match = res.body.match(/<CurrentZoneName>([^<]*)<\/CurrentZoneName>/);
+    return match ? match[1].trim() || null : null;
   }
 
   private async fetchRoomNameFromStatus(ip: string): Promise<string | null> {
-    return new Promise((resolve) => {
-      const req = http.get(`http://${ip}:1400/status/info`, (res) => {
-        let data = '';
-        res.on('data', (chunk) => { data += chunk; });
-        res.on('end', () => {
-          try {
-            const info = JSON.parse(data);
-            resolve(info.roomName || info.playerName || info.zoneName || null);
-          } catch {
-            resolve(null);
-          }
-        });
-      });
-      req.on('error', () => resolve(null));
-      req.setTimeout(3000, () => {
-        req.destroy();
-        resolve(null);
-      });
-    });
+    let res: BoundedResponse;
+    try {
+      res = await boundedRequest(
+        { hostname: ip, port: SONOS_HTTP_PORT, path: '/status/info', method: 'GET' },
+        null,
+        3000
+      );
+    } catch {
+      return null;
+    }
+    try {
+      const info = JSON.parse(res.body);
+      return info.roomName || info.playerName || info.zoneName || null;
+    } catch {
+      return null;
+    }
+  }
+
+  private postSoap(
+    ip: string,
+    path: string,
+    serviceType: string,
+    action: string,
+    envelope: string,
+    timeoutMs: number
+  ): Promise<BoundedResponse> {
+    const options: http.RequestOptions = {
+      hostname: ip,
+      port: SONOS_HTTP_PORT,
+      path,
+      method: 'POST',
+      headers: {
+        'Content-Type': 'text/xml; charset="utf-8"',
+        'SOAPAction': `"${serviceType}#${action}"`,
+        'Content-Length': Buffer.byteLength(envelope)
+      }
+    };
+    return boundedRequest(options, envelope, timeoutMs);
+  }
+
+  /** Like postSoap, but yields null on transport errors, oversize bodies, or non-2xx status. */
+  private async postSoapOrNull(
+    ip: string,
+    path: string,
+    serviceType: string,
+    action: string,
+    envelope: string,
+    timeoutMs: number
+  ): Promise<BoundedResponse | null> {
+    try {
+      const res = await this.postSoap(ip, path, serviceType, action, envelope, timeoutMs);
+      return res.statusCode >= 200 && res.statusCode < 300 ? res : null;
+    } catch {
+      return null;
+    }
   }
 
   async connect(streamUrl: string, deviceIds: string[]): Promise<void> {
@@ -227,43 +251,14 @@ export class SonosAdapter implements DeviceAdapter {
       '</s:Envelope>'
     ].join('');
 
-    return new Promise((resolve) => {
-      const options: http.RequestOptions = {
-        hostname: ip,
-        port: 1400,
-        path: '/ZoneGroupTopology/Control',
-        method: 'POST',
-        headers: {
-          'Content-Type': 'text/xml; charset="utf-8"',
-          'SOAPAction': `"${serviceType}#GetZoneGroupState"`,
-          'Content-Length': Buffer.byteLength(envelope)
-        }
-      };
-
-      const req = http.request(options, (res) => {
-        let data = '';
-        res.on('data', (chunk) => { data += chunk; });
-        res.on('end', () => {
-          if (res.statusCode && res.statusCode >= 200 && res.statusCode < 300) {
-            const m = data.match(/<ZoneGroupState>([\s\S]*?)<\/ZoneGroupState>/);
-            let xml = m ? m[1] : null;
-            if (xml && xml.includes('&lt;')) {
-              xml = xml.replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&amp;/g, '&');
-            }
-            resolve(xml);
-          } else {
-            resolve(null);
-          }
-        });
-      });
-      req.on('error', () => resolve(null));
-      req.setTimeout(5000, () => {
-        req.destroy();
-        resolve(null);
-      });
-      req.write(envelope);
-      req.end();
-    });
+    const res = await this.postSoapOrNull(ip, '/ZoneGroupTopology/Control', serviceType, 'GetZoneGroupState', envelope, 5000);
+    if (!res) return null;
+    const m = res.body.match(/<ZoneGroupState>([\s\S]*?)<\/ZoneGroupState>/);
+    let xml = m ? m[1] : null;
+    if (xml && xml.includes('&lt;')) {
+      xml = xml.replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&amp;/g, '&');
+    }
+    return xml;
   }
 
   private readonly URI_FORMATS: Array<(url: string) => string> = [
@@ -407,39 +402,17 @@ export class SonosAdapter implements DeviceAdapter {
       '</s:Envelope>'
     ].join('');
 
-    return new Promise((resolve) => {
-      const options: http.RequestOptions = {
-        hostname: ip,
-        port: 1400,
-        path: '/MediaRenderer/AVTransport/Control',
-        method: 'POST',
-        headers: {
-          'Content-Type': 'text/xml; charset="utf-8"',
-          'SOAPAction': '"urn:schemas-upnp-org:service:AVTransport:1#GetTransportInfo"',
-          'Content-Length': Buffer.byteLength(envelope)
-        }
-      };
-
-      const req = http.request(options, (res) => {
-        let data = '';
-        res.on('data', (chunk) => { data += chunk; });
-        res.on('end', () => {
-          if (res.statusCode && res.statusCode >= 200 && res.statusCode < 300) {
-            const m = data.match(/<CurrentTransportState>([^<]+)<\/CurrentTransportState>/);
-            resolve(m ? m[1].trim() : null);
-          } else {
-            resolve(null);
-          }
-        });
-      });
-      req.on('error', () => resolve(null));
-      req.setTimeout(3000, () => {
-        req.destroy();
-        resolve(null);
-      });
-      req.write(envelope);
-      req.end();
-    });
+    const res = await this.postSoapOrNull(
+      ip,
+      '/MediaRenderer/AVTransport/Control',
+      'urn:schemas-upnp-org:service:AVTransport:1',
+      'GetTransportInfo',
+      envelope,
+      3000
+    );
+    if (!res) return null;
+    const m = res.body.match(/<CurrentTransportState>([^<]+)<\/CurrentTransportState>/);
+    return m ? m[1].trim() : null;
   }
 
   private async getMediaInfo(ip: string): Promise<{ uri: string; nrTracks: string; mediaDuration: string } | null> {
@@ -455,41 +428,20 @@ export class SonosAdapter implements DeviceAdapter {
       '</s:Envelope>'
     ].join('');
 
-    return new Promise((resolve) => {
-      const options: http.RequestOptions = {
-        hostname: ip,
-        port: 1400,
-        path: '/MediaRenderer/AVTransport/Control',
-        method: 'POST',
-        headers: {
-          'Content-Type': 'text/xml; charset="utf-8"',
-          'SOAPAction': '"urn:schemas-upnp-org:service:AVTransport:1#GetMediaInfo"',
-          'Content-Length': Buffer.byteLength(envelope)
-        }
-      };
-
-      const req = http.request(options, (res) => {
-        let data = '';
-        res.on('data', (chunk) => { data += chunk; });
-        res.on('end', () => {
-          if (res.statusCode && res.statusCode >= 200 && res.statusCode < 300) {
-            const uri = (data.match(/<CurrentURI>([^<]*)<\/CurrentURI>/) || [])[1] || '';
-            const nrTracks = (data.match(/<NrTracks>([^<]*)<\/NrTracks>/) || [])[1] || '';
-            const mediaDuration = (data.match(/<MediaDuration>([^<]*)<\/MediaDuration>/) || [])[1] || '';
-            resolve({ uri, nrTracks, mediaDuration });
-          } else {
-            resolve(null);
-          }
-        });
-      });
-      req.on('error', () => resolve(null));
-      req.setTimeout(3000, () => {
-        req.destroy();
-        resolve(null);
-      });
-      req.write(envelope);
-      req.end();
-    });
+    const res = await this.postSoapOrNull(
+      ip,
+      '/MediaRenderer/AVTransport/Control',
+      'urn:schemas-upnp-org:service:AVTransport:1',
+      'GetMediaInfo',
+      envelope,
+      3000
+    );
+    if (!res) return null;
+    const data = res.body;
+    const uri = (data.match(/<CurrentURI>([^<]*)<\/CurrentURI>/) || [])[1] || '';
+    const nrTracks = (data.match(/<NrTracks>([^<]*)<\/NrTracks>/) || [])[1] || '';
+    const mediaDuration = (data.match(/<MediaDuration>([^<]*)<\/MediaDuration>/) || [])[1] || '';
+    return { uri, nrTracks, mediaDuration };
   }
 
   private delay(ms: number): Promise<void> {
@@ -568,43 +520,18 @@ export class SonosAdapter implements DeviceAdapter {
       '</s:Envelope>'
     ].join('');
 
-    return new Promise((resolve, reject) => {
-      const options: http.RequestOptions = {
-        hostname: ip,
-        port: 1400,
-        path: controlPath,
-        method: 'POST',
-        headers: {
-          'Content-Type': 'text/xml; charset="utf-8"',
-          'SOAPAction': `"${serviceType}#${action}"`,
-          'Content-Length': Buffer.byteLength(envelope)
-        }
-      };
-
-      const req = http.request(options, (res) => {
-        let data = '';
-        res.on('data', (chunk) => { data += chunk; });
-        res.on('end', () => {
-          if (res.statusCode && res.statusCode >= 200 && res.statusCode < 300) {
-            resolve();
-          } else {
-            const msg = `SOAP ${action} failed: ${res.statusCode} - ${data}`;
-            sonosError(msg);
-            reject(new Error(msg));
-          }
-        });
-      });
-
-      req.on('error', (err) => {
-        sonosError(`SOAP ${action} to ${ip} failed: ${err.message}`);
-        reject(err);
-      });
-      req.setTimeout(10000, () => {
-        req.destroy();
-        reject(new Error(`SOAP ${action} timed out`));
-      });
-      req.write(envelope);
-      req.end();
-    });
+    let res: BoundedResponse;
+    try {
+      res = await this.postSoap(ip, controlPath, serviceType, action, envelope, 10000);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      sonosError(`SOAP ${action} to ${ip} failed: ${message}`);
+      throw err instanceof Error ? err : new Error(message);
+    }
+    if (res.statusCode < 200 || res.statusCode >= 300) {
+      const msg = `SOAP ${action} failed: ${res.statusCode} - ${res.body}`;
+      sonosError(msg);
+      throw new Error(msg);
+    }
   }
 }
