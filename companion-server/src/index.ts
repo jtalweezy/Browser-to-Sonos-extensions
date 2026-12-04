@@ -125,7 +125,11 @@ function setupWebSocket(): void {
       });
 
       ws.on('message', (data: Buffer) => {
-        if (transcoderOk) input.write(data);
+        if (!transcoderOk) return;
+        if (!input.write(data) && !ws.isPaused) {
+          ws.pause();
+          input.once('drain', () => ws.resume());
+        }
       });
 
       ws.on('close', async () => {
