@@ -40,12 +40,11 @@ async function checkServerConnection() {
     try {
       const ctrl = new AbortController();
       const t = setTimeout(() => ctrl.abort(), 3000);
-      const r = await fetch(`${base}/stream.mp3`, { method: 'HEAD', signal: ctrl.signal });
+      // The stream path is secret, so any HTTP answer means the server is up.
+      await fetch(`${base}/`, { method: 'HEAD', signal: ctrl.signal });
       clearTimeout(t);
-      if (r.ok) {
-        streamReachable = true;
-        break;
-      }
+      streamReachable = true;
+      break;
     } catch {
       continue;
     }
@@ -116,7 +115,7 @@ async function fetchDevices() {
     clearTimeout(statusTimeout);
     if (statusRes?.ok) {
       const status = await statusRes.json();
-      if (status.active && status.streamUrl) {
+      if (status.active) {
         statusEl.textContent = 'Streaming to Sonos';
         statusEl.className = 'status streaming';
         startBtn.disabled = true;

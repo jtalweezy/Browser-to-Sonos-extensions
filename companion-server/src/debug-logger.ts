@@ -62,7 +62,18 @@ function truncateIfNeeded(): void {
   }
 }
 
-function append(category: LogCategory, message: string): void {
+const STREAM_TOKEN_PATTERN = /\/stream\/[A-Za-z0-9_-]+\.mp3/g;
+
+/**
+ * Replace the secret stream path token. Logs are served by the unauthenticated
+ * /api/debug/logs endpoint, so they must never contain a playable stream URL.
+ */
+export function redactStreamToken(text: string): string {
+  return text.replace(STREAM_TOKEN_PATTERN, '/stream/<redacted>.mp3');
+}
+
+function append(category: LogCategory, unsafeMessage: string): string {
+  const message = redactStreamToken(unsafeMessage);
   const ts = timestamp();
   const raw = `[${ts}] [${category}] ${message}`;
   const entry: LogEntry = { ts, category, message, raw };
@@ -77,40 +88,36 @@ function append(category: LogCategory, message: string): void {
   if (fileHandle) {
     fileHandle.write(raw + '\n');
   }
+  return message;
 }
 
 export function streamLog(message: string): void {
-  append('stream', message);
-  console.log(`[stream] ${message}`);
+  console.log(`[stream] ${append('stream', message)}`);
 }
 
 export function sonosLog(message: string): void {
-  append('sonos', message);
-  console.log(`[Sonos] ${message}`);
+  console.log(`[Sonos] ${append('sonos', message)}`);
 }
 
 export function sonosError(message: string): void {
-  append('sonos', message);
-  console.error(`[Sonos] ${message}`);
+  console.error(`[Sonos] ${append('sonos', message)}`);
 }
 
 export function websocketLog(message: string): void {
-  append('websocket', message);
-  console.log(`[WebSocket] ${message}`);
+  console.log(`[WebSocket] ${append('websocket', message)}`);
 }
 
 export function transcoderLog(message: string, isError = false): void {
-  append('transcoder', message);
+  const safe = append('transcoder', message);
   if (isError) {
-    console.error(`[Transcoder] ${message}`);
+    console.error(`[Transcoder] ${safe}`);
   } else {
-    console.log(`[Transcoder] ${message}`);
+    console.log(`[Transcoder] ${safe}`);
   }
 }
 
 export function startupLog(message: string): void {
-  append('startup', message);
-  console.log(message);
+  console.log(append('startup', message));
 }
 
 export function getLogs(tail?: number): LogEntry[] {

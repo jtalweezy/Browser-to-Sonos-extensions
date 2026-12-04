@@ -1,4 +1,5 @@
 import * as http from 'http';
+import { randomBytes, timingSafeEqual } from 'crypto';
 import { streamLog } from './debug-logger';
 
 const MP3_SILENCE_FRAME = Buffer.from([
@@ -9,20 +10,60 @@ const MP3_SILENCE_FRAME = Buffer.from([
 ]);
 
 const FAKE_CONTENT_LENGTH = 1073741824;
+const STREAM_TOKEN_BYTES = 32;
+
+function createStreamPath(): string {
+  return `/stream/${randomBytes(STREAM_TOKEN_BYTES).toString('base64url')}.mp3`;
+}
 
 export class StreamServer {
   private server: http.Server | null = null;
   private clients: http.ServerResponse[] = [];
   private port: number;
+  // The unguessable path is the only credential: speakers fetch a plain URL and
+  // cannot send headers or cookies.
+  private authorizedPath: string = createStreamPath();
 
   constructor(port: number) {
     this.port = port;
   }
 
+  getAuthorizedPath(): string {
+    return this.authorizedPath;
+  }
+
+  /**
+   * Issue a new stream path and disconnect every listener that was admitted
+   * with the previous one.
+   */
+  rotateAuthorizedPath(): string {
+    this.authorizedPath = createStreamPath();
+    this.endClients();
+    return this.authorizedPath;
+  }
+
+  private isAuthorizedPath(url: string | undefined): boolean {
+    const requested = Buffer.from((url || '').split('?')[0]);
+    const expected = Buffer.from(this.authorizedPath);
+    return requested.length === expected.length && timingSafeEqual(requested, expected);
+  }
+
+  private endClients(): void {
+    const clients = this.clients;
+    this.clients = [];
+    clients.forEach((res) => {
+      try {
+        res.end();
+      } catch {
+        // Ignore
+      }
+    });
+  }
+
   start(): Promise<number> {
     return new Promise((resolve) => {
       this.server = http.createServer((req, res) => {
-        if (req.url === '/stream.mp3') {
+        if ((req.method === 'GET' || req.method === 'HEAD') && this.isAuthorizedPath(req.url)) {
           const clientIp = req.socket.remoteAddress || 'unknown';
           const rangeInfo = req.headers.range ? ` Range: ${req.headers.range}` : '';
           streamLog(`${req.method} from ${clientIp}${rangeInfo}`);
@@ -83,14 +124,7 @@ export class StreamServer {
 
   stop(): Promise<void> {
     return new Promise((resolve) => {
-      this.clients.forEach((res) => {
-        try {
-          res.end();
-        } catch {
-          // Ignore
-        }
-      });
-      this.clients = [];
+      this.endClients();
       if (this.server) {
         this.server.close(() => {
           this.server = null;

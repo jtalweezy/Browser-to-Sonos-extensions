@@ -33,12 +33,12 @@ Write-Host "`n[4] For local stream (our server):" -ForegroundColor Yellow
 Write-Host "  - Sonos (192.168.2.x) must reach PC on port 8000"
 Write-Host "  - Set STREAM_HOST to PC IP on Sonos subnet, e.g:"
 Write-Host "    `$env:STREAM_HOST = `"192.168.2.XXX`""
-Write-Host "  - From phone/device on 192.168.2.x, test: http://PC_IP:8000/stream.mp3"
+Write-Host "  - From phone/device on 192.168.2.x, test the current Stream URL printed by the server at startup (http://PC_IP:8000/stream/<token>.mp3)"
 
 Write-Host "`n[5] Test stream reachability (run when server is up):" -ForegroundColor Yellow
 $ip = (Get-NetIPAddress -AddressFamily IPv4 | Where-Object { $_.IPAddress -like "192.168.*" } | Select-Object -First 1).IPAddress
 if ($ip) {
-    Write-Host "  curl -I http://${ip}:8000/stream.mp3"
+    Write-Host "  curl -I <Stream URL from server console>   (host should be ${ip})"
 } else {
-    Write-Host "  curl -I http://YOUR_PC_IP:8000/stream.mp3"
+    Write-Host "  curl -I <Stream URL from server console>"
 }
