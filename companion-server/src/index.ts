@@ -8,10 +8,15 @@ import { UnifiAdapter } from './adapters/unifi/unifi-adapter';
 import { Device, StreamStatus } from './types';
 import { DeviceAdapter } from './adapters/types';
 import { streamLog, websocketLog, transcoderLog, getLogsRaw } from './debug-logger';
+import { resolveApiToken, isAuthorized } from './api-auth';
 
 const WS_PORT = parseInt(process.env.WS_PORT || '8765', 10);
 const HTTP_STREAM_PORT = parseInt(process.env.HTTP_STREAM_PORT || '8000', 10);
 const API_PORT = parseInt(process.env.API_PORT || '3000', 10);
+// Control API and audio input are only for the extension on this machine.
+// Only the HTTP stream port is exposed to the LAN, because speakers fetch from it.
+const LOCAL_BIND_HOST = '127.0.0.1';
+const apiToken = resolveApiToken();
 
 const adapters: DeviceAdapter[] = [
   new SonosAdapter(),
@@ -88,8 +93,21 @@ function setupStreamServer(): void {
   });
 }
 
+function isAllowedWebSocketOrigin(origin: string | undefined): boolean {
+  if (!origin) return true;
+  return origin.startsWith('chrome-extension://') || origin.startsWith('moz-extension://');
+}
+
 function setupWebSocket(): void {
-  wss = new WebSocketServer({ port: WS_PORT });
+  wss = new WebSocketServer({
+    host: LOCAL_BIND_HOST,
+    port: WS_PORT,
+    verifyClient: (info: { origin?: string }) => {
+      if (isAllowedWebSocketOrigin(info.origin)) return true;
+      websocketLog(`rejected connection from origin ${info.origin}`);
+      return false;
+    }
+  });
   console.log(`WebSocket server on port ${WS_PORT}`);
 
   wss.on('connection', (ws) => {
@@ -165,13 +183,13 @@ function setupWebSocket(): void {
 function setupApi(): void {
   const server = http.createServer(async (req, res) => {
     res.setHeader('Content-Type', 'application/json');
-    res.setHeader('Access-Control-Allow-Origin', '*');
 
-    if (req.method === 'OPTIONS') {
-      res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
-      res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
-      res.writeHead(204);
-      res.end();
+    // No CORS headers: the extension reaches the API through host_permissions,
+    // and web pages must not be able to read or drive it.
+    if (!isAuthorized(req, apiToken.value)) {
+      req.resume();
+      res.writeHead(401, { 'WWW-Authenticate': 'Bearer' });
+      res.end(JSON.stringify({ error: 'Unauthorized. Enter the companion API token in the extension.' }));
       return;
     }
 
@@ -309,8 +327,8 @@ function setupApi(): void {
   });
 
   apiServer = server;
-  server.listen(API_PORT, '0.0.0.0', () => {
-    console.log(`API server on port ${API_PORT}`);
+  server.listen(API_PORT, LOCAL_BIND_HOST, () => {
+    console.log(`API server on port ${API_PORT} (bound to ${LOCAL_BIND_HOST})`);
   });
 }
 
@@ -320,6 +338,13 @@ async function main(): Promise<void> {
   setupStreamServer();
   setupWebSocket();
   setupApi();
+  if (apiToken.generated) {
+    // Printed to the console only; never written to the debug log buffer or file.
+    console.log(
+      `[Startup] COMPANION_API_TOKEN is not set. Generated API token for this run: ${apiToken.value}`
+    );
+    console.log('[Startup] Paste it into the extension popup. Set COMPANION_API_TOKEN to keep it stable across restarts.');
+  }
   const streamHost = getStreamHost();
   console.log(`Companion server ready. Stream URL: http://${streamHost}:${HTTP_STREAM_PORT}/stream.mp3`);
   const ffmpegOk = await checkFfmpegAvailable();
