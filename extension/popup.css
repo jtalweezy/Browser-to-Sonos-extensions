@@ -31,6 +31,31 @@ h2 {
   color: #c00;
 }
 
+.token-section {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  margin-bottom: 12px;
+  font-size: 12px;
+}
+
+.token-section label {
+  width: 100%;
+}
+
+.token-section input {
+  flex: 1;
+  font-size: 12px;
+  padding: 4px;
+}
+
+.token-section button {
+  padding: 4px 8px;
+  font-size: 12px;
+  cursor: pointer;
+}
+
 .buttons {
   margin-bottom: 12px;
 }
