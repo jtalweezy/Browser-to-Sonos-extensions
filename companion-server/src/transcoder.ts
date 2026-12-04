@@ -2,12 +2,15 @@ import { spawn } from 'child_process';
 import { PassThrough } from 'stream';
 
 const INPUT_BUFFER_KB = 128;
+const FFMPEG_CHECK_TTL_MS = 30000;
+
+let ffmpegCheck: { result: Promise<boolean>; at: number } | null = null;
 
 function getFfmpegPath(): string {
   return process.env.FFMPEG_PATH || 'ffmpeg';
 }
 
-export async function checkFfmpegAvailable(): Promise<boolean> {
+function runFfmpegCheck(): Promise<boolean> {
   return new Promise((resolve) => {
     const ffmpeg = spawn(getFfmpegPath(), ['-version'], { stdio: 'ignore' });
     ffmpeg.on('error', () => resolve(false));
@@ -15,7 +18,27 @@ export async function checkFfmpegAvailable(): Promise<boolean> {
   });
 }
 
-export function createTranscoder(): { input: PassThrough; output: NodeJS.ReadableStream } {
+/**
+ * Cached so that callers (e.g. the health endpoint) cannot spawn one FFmpeg
+ * process per request; concurrent callers share the same in-flight check.
+ */
+export function checkFfmpegAvailable(): Promise<boolean> {
+  const now = Date.now();
+  if (!ffmpegCheck || now - ffmpegCheck.at > FFMPEG_CHECK_TTL_MS) {
+    ffmpegCheck = { result: runFfmpegCheck(), at: now };
+  }
+  return ffmpegCheck.result;
+}
+
+export interface Transcoder {
+  input: PassThrough;
+  output: NodeJS.ReadableStream;
+  /** Resolves once the FFmpeg process has exited or failed to start. */
+  exited: Promise<void>;
+  kill(): void;
+}
+
+export function createTranscoder(): Transcoder {
   const input = new PassThrough({ highWaterMark: INPUT_BUFFER_KB * 1024 });
   const ffmpegPath = getFfmpegPath();
 
@@ -33,7 +56,15 @@ export function createTranscoder(): { input: PassThrough; output: NodeJS.Readabl
     stdio: ['pipe', 'pipe', 'pipe']
   });
 
+  const exited = new Promise<void>((resolve) => {
+    ffmpeg.once('close', () => resolve());
+    ffmpeg.once('error', () => resolve());
+  });
+
   input.pipe(ffmpeg.stdin);
+  ffmpeg.stdin.on('error', () => {
+    // EPIPE after FFmpeg exits; exit is reported via `exited`
+  });
 
   ffmpeg.stderr?.on('data', () => {
     // Suppress stderr; errors surface via handleTranscoderError
@@ -46,5 +77,11 @@ export function createTranscoder(): { input: PassThrough; output: NodeJS.Readabl
     input.emit('error', new Error(msg));
   });
 
-  return { input, output: ffmpeg.stdout! };
+  const kill = (): void => {
+    if (ffmpeg.exitCode === null && ffmpeg.signalCode === null) {
+      ffmpeg.kill('SIGKILL');
+    }
+  };
+
+  return { input, output: ffmpeg.stdout, exited, kill };
 }
