@@ -1,21 +1,58 @@
 import * as dgram from 'dgram';
 import * as http from 'http';
+import * as net from 'net';
 import { Device } from '../../types';
 import { DeviceAdapter } from '../types';
-import { sonosLog, sonosError } from '../../debug-logger';
+import { sonosLog, sonosError, sonosDetail } from '../../debug-logger';
 
 const SSDP_MULTICAST = '239.255.255.250';
 const SSDP_PORT = 1900;
 const SONOS_SEARCH_TARGET = 'urn:schemas-upnp-org:device:ZonePlayer:1';
+const SONOS_PORT = 1400;
 
 interface SonosDeviceInfo {
   ip: string;
   room?: string;
 }
 
+/** RFC 1918 IPv4 ranges. Sonos players live on the local network only. */
+export function isPrivateIPv4(ip: string): boolean {
+  if (!net.isIPv4(ip)) return false;
+  const [a, b] = ip.split('.').map((part) => parseInt(part, 10));
+  if (a === 10) return true;
+  if (a === 172 && b >= 16 && b <= 31) return true;
+  if (a === 192 && b === 168) return true;
+  return false;
+}
+
+/**
+ * Returns the speaker IP named by an SSDP reply, or null when the reply must be ignored.
+ * The LOCATION host must be a literal private IPv4 address on port 1400 and must equal
+ * the UDP source of the reply; otherwise any host on the network could name a third
+ * host as a "speaker" and have this server send it HTTP/SOAP requests.
+ */
+export function speakerIpFromSsdpReply(message: string, sourceAddress: string): string | null {
+  const locationMatch = message.match(/^LOCATION:\s*(.+)$/im);
+  if (!locationMatch) return null;
+  let url: URL;
+  try {
+    url = new URL(locationMatch[1].trim());
+  } catch {
+    return null;
+  }
+  if (url.protocol !== 'http:') return null;
+  const ip = url.hostname;
+  if (!isPrivateIPv4(ip)) return null;
+  if (ip !== sourceAddress) return null;
+  if (url.port !== '' && url.port !== String(SONOS_PORT)) return null;
+  return ip;
+}
+
 export class SonosAdapter implements DeviceAdapter {
   readonly type = 'sonos';
   private connectedDevices: Map<string, SonosDeviceInfo> = new Map();
+  /** Devices from the most recent discovery; every entry passed speakerIpFromSsdpReply. */
+  private discoveredDevices: Map<string, SonosDeviceInfo> = new Map();
   private streamUrl: string | null = null;
 
   async discover(): Promise<Device[]> {
@@ -24,7 +61,11 @@ export class SonosAdapter implements DeviceAdapter {
       const devices: Map<string, Device> = new Map();
       const timeout = setTimeout(() => {
         client.close();
-        resolve(Array.from(devices.values()));
+        const result = Array.from(devices.values());
+        this.discoveredDevices = new Map(
+          result.map((d) => [d.id, { ip: d.ip, room: d.room }])
+        );
+        resolve(result);
       }, 5000);
 
       const searchMessage = [
@@ -37,14 +78,10 @@ export class SonosAdapter implements DeviceAdapter {
         ''
       ].join('\r\n');
 
-      client.on('message', async (msg) => {
-        const str = msg.toString();
-        const locationMatch = str.match(/LOCATION:\s*(.+)/i);
-        if (!locationMatch) return;
-        const location = locationMatch[1].trim();
-        const url = new URL(location);
-        const ip = url.hostname;
-        const key = `${ip}:${url.port || 1400}`;
+      client.on('message', async (msg, rinfo) => {
+        const ip = speakerIpFromSsdpReply(msg.toString(), rinfo.address);
+        if (!ip) return;
+        const key = `${ip}:${SONOS_PORT}`;
         if (devices.has(key)) return;
 
         try {
@@ -149,29 +186,48 @@ export class SonosAdapter implements DeviceAdapter {
     });
   }
 
+  /**
+   * Only ids returned by discover() are accepted; anything else is dropped. The resolved
+   * device records are bound here and play/pause/disconnect act only on them.
+   */
   async connect(streamUrl: string, deviceIds: string[]): Promise<void> {
     this.streamUrl = streamUrl;
     this.connectedDevices.clear();
-    const coordinatorIds = await this.filterToCoordinators(deviceIds);
-    for (const id of coordinatorIds) {
-      const [ip] = id.split(':');
-      this.connectedDevices.set(id, { ip });
+    const known = this.discoveredDevices;
+    const selected = new Map<string, SonosDeviceInfo>();
+    for (const id of deviceIds) {
+      const info = known.get(id);
+      if (info) {
+        selected.set(id, info);
+      } else {
+        sonosLog(`Ignoring device ${id}: not found by discovery`);
+      }
+    }
+    const coordinators = await this.filterToCoordinators(selected, known);
+    for (const [id, info] of coordinators) {
+      this.connectedDevices.set(id, info);
     }
   }
 
   /**
-   * Get ZoneGroupState and return only coordinator IDs. Sending SetAVTransportURI
+   * Get ZoneGroupState and return only coordinators. Sending SetAVTransportURI
    * to a satellite (non-coordinator) in a group causes error 1023.
+   * A coordinator reported by ZoneGroupState is used only if it is itself a
+   * discovered device; the topology reply comes from the speaker and is not trusted
+   * to name an arbitrary host.
    */
-  private async filterToCoordinators(deviceIds: string[]): Promise<string[]> {
-    if (deviceIds.length === 0) return [];
-    const firstIp = deviceIds[0].split(':')[0];
-    const xml = await this.getZoneGroupState(firstIp);
-    if (!xml) return deviceIds;
+  private async filterToCoordinators(
+    selected: Map<string, SonosDeviceInfo>,
+    known: Map<string, SonosDeviceInfo>
+  ): Promise<Map<string, SonosDeviceInfo>> {
+    if (selected.size === 0) return selected;
+    const first = selected.values().next().value as SonosDeviceInfo;
+    const xml = await this.getZoneGroupState(first.ip);
+    if (!xml) return selected;
 
     const ipToCoordinatorIp = new Map<string, string>();
     const zoneGroups = xml.match(/<ZoneGroup[^>]*>[\s\S]*?<\/ZoneGroup>/g);
-    if (!zoneGroups) return deviceIds;
+    if (!zoneGroups) return selected;
 
     for (const g of zoneGroups) {
       const coordUuidMatch = g.match(/Coordinator="(RINCON_[^"]+)"/);
@@ -198,21 +254,22 @@ export class SonosAdapter implements DeviceAdapter {
       }
     }
 
-    const seen = new Set<string>();
-    const result: string[] = [];
-    for (const id of deviceIds) {
-      const ip = id.split(':')[0];
-      const coordIp = ipToCoordinatorIp.get(ip) || ip;
-      const coordId = `${coordIp}:1400`;
-      if (!seen.has(coordId)) {
-        seen.add(coordId);
-        result.push(coordId);
+    const result = new Map<string, SonosDeviceInfo>();
+    for (const [id, info] of selected) {
+      const coordIp = ipToCoordinatorIp.get(info.ip);
+      const coordId = coordIp ? `${coordIp}:${SONOS_PORT}` : id;
+      const coordInfo = known.get(coordId);
+      if (coordInfo) {
+        if (!result.has(coordId)) result.set(coordId, coordInfo);
+      } else {
+        sonosLog(`Ignoring coordinator ${coordIp} for ${info.ip}: not found by discovery`);
+        if (!result.has(id)) result.set(id, info);
       }
     }
-    if (result.length !== deviceIds.length) {
-      sonosLog(`Using coordinators only: ${result.join(', ')} (from ${deviceIds.length} selected)`);
+    if (result.size !== selected.size) {
+      sonosLog(`Using coordinators only: ${Array.from(result.keys()).join(', ')} (from ${selected.size} selected)`);
     }
-    return result.length > 0 ? result : deviceIds;
+    return result.size > 0 ? result : selected;
   }
 
   private async getZoneGroupState(ip: string): Promise<string | null> {
@@ -588,8 +645,10 @@ export class SonosAdapter implements DeviceAdapter {
           if (res.statusCode && res.statusCode >= 200 && res.statusCode < 300) {
             resolve();
           } else {
-            const msg = `SOAP ${action} failed: ${res.statusCode} - ${data}`;
-            sonosError(msg);
+            const upnpCode = (data.match(/<errorCode>(\d+)<\/errorCode>/) || [])[1];
+            const msg = `SOAP ${action} failed: ${res.statusCode}${upnpCode ? ` UPnPError ${upnpCode}` : ''}`;
+            sonosError(`${msg} (${ip})`);
+            sonosDetail(`SOAP ${action} response body from ${ip}: ${data.slice(0, 2000)}`);
             reject(new Error(msg));
           }
         });

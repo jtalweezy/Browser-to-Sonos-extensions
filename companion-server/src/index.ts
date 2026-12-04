@@ -200,9 +200,20 @@ function setupApi(): void {
           res.writeHead(code);
           res.end(JSON.stringify(data));
         };
+        let parsed: { deviceIds?: unknown } | null;
         try {
-          const { deviceIds } = JSON.parse(body || '{}');
-          if (!Array.isArray(deviceIds) || deviceIds.length === 0) {
+          parsed = JSON.parse(body || '{}');
+        } catch {
+          sendResponse(400, { error: 'Invalid JSON body' });
+          return;
+        }
+        try {
+          const deviceIds = parsed?.deviceIds;
+          if (
+            !Array.isArray(deviceIds) ||
+            deviceIds.length === 0 ||
+            !deviceIds.every((id): id is string => typeof id === 'string')
+          ) {
             sendResponse(400, { error: 'deviceIds required' });
             return;
           }
@@ -246,7 +257,7 @@ function setupApi(): void {
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err);
           streamLog(`start error: ${msg}`);
-          sendResponse(500, { error: msg });
+          sendResponse(500, { error: 'Sonos SOAP request failed. See companion server logs for details.' });
         }
       });
       return;
