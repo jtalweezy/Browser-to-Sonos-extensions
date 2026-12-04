@@ -10,6 +10,30 @@ const refreshBtn = document.getElementById('refreshDevices');
 const retryBtn = document.getElementById('retryConnection');
 const streamToSelectedBtn = document.getElementById('streamToSelected');
 const errorEl = document.getElementById('error');
+const apiTokenInput = document.getElementById('apiToken');
+const saveTokenBtn = document.getElementById('saveToken');
+
+const API_TOKEN_STORAGE_KEY = 'companionApiToken';
+const UNAUTHORIZED_MESSAGE = 'Companion server rejected the API token. Paste the token shown in the server console (or COMPANION_API_TOKEN) and click Save.';
+let apiToken = '';
+
+async function loadApiToken() {
+  const stored = await chrome.storage.local.get(API_TOKEN_STORAGE_KEY);
+  apiToken = stored[API_TOKEN_STORAGE_KEY] || '';
+  apiTokenInput.value = apiToken;
+}
+
+async function saveApiToken() {
+  apiToken = apiTokenInput.value.trim();
+  await chrome.storage.local.set({ [API_TOKEN_STORAGE_KEY]: apiToken });
+  fetchDevices();
+}
+
+function apiFetch(base, path, options = {}) {
+  const headers = { ...(options.headers || {}) };
+  if (apiToken) headers.Authorization = `Bearer ${apiToken}`;
+  return fetch(`${base}${path}`, { ...options, headers });
+}
 
 let devices = [];
 let selectedDeviceIds = [];
@@ -24,12 +48,18 @@ async function checkServerConnection() {
     try {
       const controller = new AbortController();
       const timeout = setTimeout(() => controller.abort(), 5000);
-      const res = await fetch(`${base}/api/health`, { signal: controller.signal });
+      const res = await apiFetch(base, '/api/health', { signal: controller.signal });
       clearTimeout(timeout);
       if (res.ok) {
         API_BASE = base;
         serverOnline = true;
         return true;
+      }
+      if (res.status === 401 || res.status === 403) {
+        API_BASE = base;
+        lastConnectionError = UNAUTHORIZED_MESSAGE;
+        serverOnline = false;
+        return false;
       }
     } catch (err) {
       continue;
@@ -76,7 +106,7 @@ function startRetryInterval() {
 }
 
 async function cleanupStaleCapture() {
-  await fetch(`${API_BASE}/api/stream/stop`, { method: 'POST' }).catch(() => {});
+  await apiFetch(API_BASE, '/api/stream/stop', { method: 'POST' }).catch(() => {});
   await chrome.runtime.sendMessage({ action: 'stopStreaming' });
   await new Promise((r) => setTimeout(r, 400));
 }
@@ -96,6 +126,16 @@ async function fetchDevices() {
   statusEl.textContent = 'Connecting...';
   statusEl.className = 'status idle';
   const connected = await checkServerConnection();
+  if (!connected && lastConnectionError === UNAUTHORIZED_MESSAGE) {
+    stopRetryInterval();
+    statusEl.textContent = 'Token required';
+    statusEl.className = 'status error';
+    errorEl.textContent = UNAUTHORIZED_MESSAGE;
+    if (retryBtn) retryBtn.style.display = 'none';
+    deviceListEl.innerHTML = '';
+    startBtn.disabled = true;
+    return;
+  }
   if (!connected) {
     statusEl.textContent = 'Server offline';
     statusEl.className = 'status error';
@@ -112,7 +152,7 @@ async function fetchDevices() {
   try {
     const statusController = new AbortController();
     const statusTimeout = setTimeout(() => statusController.abort(), 10000);
-    const statusRes = await fetch(`${API_BASE}/api/stream/status`, { signal: statusController.signal }).catch(() => null);
+    const statusRes = await apiFetch(API_BASE, '/api/stream/status', { signal: statusController.signal }).catch(() => null);
     clearTimeout(statusTimeout);
     if (statusRes?.ok) {
       const status = await statusRes.json();
@@ -147,7 +187,7 @@ async function fetchDevices() {
   }
   await cleanupStaleCaptureIfNeeded();
   try {
-    const healthRes = await fetch(`${API_BASE}/api/health`).catch(() => null);
+    const healthRes = await apiFetch(API_BASE, '/api/health').catch(() => null);
     if (healthRes?.ok) {
       const health = await healthRes.json();
       if (health.ffmpegAvailable === false) {
@@ -155,7 +195,7 @@ async function fetchDevices() {
         errorEl.className = 'error';
       }
     }
-    const res = await fetch(`${API_BASE}/api/devices`);
+    const res = await apiFetch(API_BASE, '/api/devices');
     if (!res.ok) throw new Error('Failed to fetch devices');
     devices = await res.json();
     renderDevices();
@@ -267,7 +307,7 @@ async function stopStreaming() {
   errorEl.textContent = '';
   startedStreamingThisSession = false;
   try {
-    await fetch(`${API_BASE}/api/stream/stop`, { method: 'POST' }).catch(() => {});
+    await apiFetch(API_BASE, '/api/stream/stop', { method: 'POST' }).catch(() => {});
     await chrome.runtime.sendMessage({ action: 'stopStreaming' });
     statusEl.textContent = 'Idle';
     statusEl.className = 'status idle';
@@ -288,7 +328,7 @@ async function streamToSelected() {
   streamToSelectedBtn.disabled = true;
   errorEl.textContent = '';
   try {
-    const res = await fetch(`${API_BASE}/api/stream/start`, {
+    const res = await apiFetch(API_BASE, '/api/stream/start', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ deviceIds: selectedDeviceIds })
@@ -335,6 +375,7 @@ if (retryBtn) {
   });
 }
 streamToSelectedBtn.addEventListener('click', streamToSelected);
+saveTokenBtn.addEventListener('click', saveApiToken);
 
 chrome.runtime.onMessage.addListener((msg) => {
   if (msg.action === 'streamingStopped') {
@@ -347,4 +388,4 @@ chrome.runtime.onMessage.addListener((msg) => {
   }
 });
 
-fetchDevices();
+loadApiToken().then(fetchDevices);
