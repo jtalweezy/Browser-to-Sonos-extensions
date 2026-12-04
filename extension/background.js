@@ -24,7 +24,7 @@ async function closeOffscreen() {
   offscreenCreated = false;
 }
 
-let pendingStreamId = null;
+let pendingCapture = null;
 
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (msg.action === 'startStreaming') {
@@ -32,25 +32,26 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       try {
         const streamId = msg.streamId;
         if (!streamId) throw new Error('No stream ID');
-        pendingStreamId = streamId;
+        if (!msg.wsToken) throw new Error('No server token');
+        pendingCapture = { streamId, wsToken: msg.wsToken };
         await createOffscreen();
-        if (pendingStreamId) {
-          chrome.runtime.sendMessage({ action: 'captureAudio', streamId: pendingStreamId });
-          pendingStreamId = null;
+        if (pendingCapture) {
+          chrome.runtime.sendMessage({ action: 'captureAudio', ...pendingCapture });
+          pendingCapture = null;
         }
         isStreaming = true;
         sendResponse({ ok: true });
       } catch (err) {
-        pendingStreamId = null;
+        pendingCapture = null;
         sendResponse({ ok: false, error: err.message });
       }
     })();
     return true;
   }
   if (msg.action === 'offscreenReady') {
-    if (pendingStreamId) {
-      chrome.runtime.sendMessage({ action: 'captureAudio', streamId: pendingStreamId });
-      pendingStreamId = null;
+    if (pendingCapture) {
+      chrome.runtime.sendMessage({ action: 'captureAudio', ...pendingCapture });
+      pendingCapture = null;
     }
   }
   if (msg.action === 'stopStreaming') {

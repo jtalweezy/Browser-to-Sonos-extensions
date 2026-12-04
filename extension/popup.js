@@ -10,6 +10,9 @@ const refreshBtn = document.getElementById('refreshDevices');
 const retryBtn = document.getElementById('retryConnection');
 const streamToSelectedBtn = document.getElementById('streamToSelected');
 const errorEl = document.getElementById('error');
+const wsTokenInput = document.getElementById('wsToken');
+const extensionOriginEl = document.getElementById('extensionOrigin');
+const WS_TOKEN_KEY = 'wsToken';
 
 let devices = [];
 let selectedDeviceIds = [];
@@ -219,13 +222,18 @@ async function startStreaming(retryAfterCleanup = false) {
       return;
     }
   }
+  const wsToken = wsTokenInput.value.trim();
+  if (!wsToken) {
+    errorEl.textContent = 'Enter the server token (stored by the companion server in its ws-token file, or COMPANION_WS_TOKEN).';
+    return;
+  }
   try {
     const tab = await getTabToStream();
     if (!tab?.id) {
       throw new Error('Switch to a tab playing audio (e.g., YouTube, Spotify) and try again. Chrome internal pages cannot be captured.');
     }
     const streamId = await chrome.tabCapture.getMediaStreamId({ targetTabId: tab.id });
-    const response = await chrome.runtime.sendMessage({ action: 'startStreaming', streamId });
+    const response = await chrome.runtime.sendMessage({ action: 'startStreaming', streamId, wsToken });
     if (response && !response.ok) {
       throw new Error(response.error || 'Failed to start');
     }
@@ -335,6 +343,16 @@ if (retryBtn) {
   });
 }
 streamToSelectedBtn.addEventListener('click', streamToSelected);
+
+extensionOriginEl.textContent = `chrome-extension://${chrome.runtime.id}`;
+chrome.storage.local.get(WS_TOKEN_KEY).then((stored) => {
+  if (stored && typeof stored[WS_TOKEN_KEY] === 'string') {
+    wsTokenInput.value = stored[WS_TOKEN_KEY];
+  }
+});
+wsTokenInput.addEventListener('change', () => {
+  chrome.storage.local.set({ [WS_TOKEN_KEY]: wsTokenInput.value.trim() });
+});
 
 chrome.runtime.onMessage.addListener((msg) => {
   if (msg.action === 'streamingStopped') {

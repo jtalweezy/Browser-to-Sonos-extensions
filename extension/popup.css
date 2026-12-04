@@ -31,6 +31,27 @@ h2 {
   color: #c00;
 }
 
+.token-section {
+  margin-bottom: 12px;
+  font-size: 12px;
+}
+
+.token-section input {
+  display: block;
+  width: 100%;
+  box-sizing: border-box;
+  margin-top: 4px;
+  padding: 4px;
+  font-size: 12px;
+}
+
+.token-section .hint {
+  margin: 4px 0 0 0;
+  font-size: 11px;
+  color: #666;
+  word-break: break-all;
+}
+
 .buttons {
   margin-bottom: 12px;
 }

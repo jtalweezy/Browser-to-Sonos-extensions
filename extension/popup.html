@@ -9,6 +9,11 @@
   <div class="container">
     <h1>Browser to Sonos</h1>
     <p id="status" class="status idle">Idle</p>
+    <div class="token-section">
+      <label for="wsToken">Server token</label>
+      <input id="wsToken" type="password" autocomplete="off" spellcheck="false" placeholder="Token from the companion server">
+      <p class="hint">Extension origin: <code id="extensionOrigin"></code></p>
+    </div>
     <div class="buttons">
       <button id="startBtn">Start streaming</button>
       <button id="stopBtn" disabled>Stop streaming</button>
