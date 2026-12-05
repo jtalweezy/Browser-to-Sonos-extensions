@@ -9,6 +9,9 @@ const MP3_SILENCE_FRAME = Buffer.from([
 ]);
 
 const FAKE_CONTENT_LENGTH = 1073741824;
+// About 60 s of 128 kbps MP3. A live stream cannot wait for one slow listener, so a
+// listener that falls this far behind is dropped instead of buffered without limit.
+const MAX_CLIENT_BUFFER_BYTES = 1024 * 1024;
 
 export class StreamServer {
   private server: http.Server | null = null;
@@ -72,6 +75,12 @@ export class StreamServer {
   write(chunk: Buffer): void {
     const toRemove: number[] = [];
     this.clients.forEach((res, i) => {
+      if (res.writableLength > MAX_CLIENT_BUFFER_BYTES) {
+        streamLog(`dropping listener ${res.socket?.remoteAddress || 'unknown'}: ${res.writableLength} bytes unsent`);
+        res.destroy();
+        toRemove.push(i);
+        return;
+      }
       try {
         res.write(chunk);
       } catch {
