@@ -22,10 +22,19 @@ export class SonosAdapter implements DeviceAdapter {
     return new Promise((resolve) => {
       const client = dgram.createSocket('udp4');
       const devices: Map<string, Device> = new Map();
-      const timeout = setTimeout(() => {
-        client.close();
+      let finished = false;
+      const finish = (): void => {
+        if (finished) return;
+        finished = true;
+        clearTimeout(timeout);
+        try {
+          client.close();
+        } catch {
+          // Socket already closed
+        }
         resolve(Array.from(devices.values()));
-      }, 5000);
+      };
+      const timeout = setTimeout(finish, 5000);
 
       const searchMessage = [
         'M-SEARCH * HTTP/1.1',
@@ -37,40 +46,74 @@ export class SonosAdapter implements DeviceAdapter {
         ''
       ].join('\r\n');
 
-      client.on('message', async (msg) => {
-        const str = msg.toString();
-        const locationMatch = str.match(/LOCATION:\s*(.+)/i);
-        if (!locationMatch) return;
-        const location = locationMatch[1].trim();
-        const url = new URL(location);
-        const ip = url.hostname;
-        const key = `${ip}:${url.port || 1400}`;
-        if (devices.has(key)) return;
-
+      // Replies come from any host on the LAN, so nothing in this handler may
+      // throw or reject: an escaped error would terminate the process.
+      client.on('message', (msg) => {
+        let target: { ip: string; key: string } | null;
         try {
-          const room = await this.fetchRoomName(ip);
-          devices.set(key, {
-            id: key,
-            type: 'sonos',
-            name: room || `Sonos ${ip}`,
-            ip,
-            room: room || undefined
-          });
-        } catch {
-          devices.set(key, {
-            id: key,
-            type: 'sonos',
-            name: `Sonos ${ip}`,
-            ip
-          });
+          target = this.parseSsdpLocation(msg);
+        } catch (err) {
+          sonosError(`Ignoring SSDP reply: ${err instanceof Error ? err.message : String(err)}`);
+          return;
         }
+        if (!target || devices.has(target.key)) return;
+        this.addDiscoveredDevice(devices, target.ip, target.key).catch((err: unknown) => {
+          sonosError(`Failed to add SSDP device ${target.key}: ${err instanceof Error ? err.message : String(err)}`);
+        });
+      });
+
+      client.on('error', (err) => {
+        sonosError(`SSDP discovery socket error: ${err.message}`);
+        finish();
       });
 
       client.bind(() => {
-        client.setBroadcast(true);
-        client.setMulticastTTL(4);
-        client.send(searchMessage, 0, searchMessage.length, SSDP_PORT, SSDP_MULTICAST);
+        try {
+          client.setBroadcast(true);
+          client.setMulticastTTL(4);
+          client.send(searchMessage, 0, searchMessage.length, SSDP_PORT, SSDP_MULTICAST);
+        } catch (err) {
+          sonosError(`SSDP search failed: ${err instanceof Error ? err.message : String(err)}`);
+          finish();
+        }
       });
+    });
+  }
+
+  /**
+   * Extract the device address from an SSDP reply's LOCATION header.
+   * Returns null when the reply has no usable http(s) LOCATION.
+   */
+  private parseSsdpLocation(msg: Buffer): { ip: string; key: string } | null {
+    const locationMatch = msg.toString().match(/LOCATION:\s*(.+)/i);
+    if (!locationMatch) return null;
+    const location = locationMatch[1].trim();
+    if (!URL.canParse(location)) {
+      sonosLog(`Ignoring SSDP reply with invalid LOCATION: ${JSON.stringify(location.slice(0, 200))}`);
+      return null;
+    }
+    const url = new URL(location);
+    if ((url.protocol !== 'http:' && url.protocol !== 'https:') || !url.hostname) {
+      sonosLog(`Ignoring SSDP reply with unsupported LOCATION: ${JSON.stringify(location.slice(0, 200))}`);
+      return null;
+    }
+    const ip = url.hostname;
+    return { ip, key: `${ip}:${url.port || 1400}` };
+  }
+
+  private async addDiscoveredDevice(devices: Map<string, Device>, ip: string, key: string): Promise<void> {
+    let room: string | null = null;
+    try {
+      room = await this.fetchRoomName(ip);
+    } catch {
+      // Fall back to an IP-based name
+    }
+    devices.set(key, {
+      id: key,
+      type: 'sonos',
+      name: room || `Sonos ${ip}`,
+      ip,
+      room: room || undefined
     });
   }
 
