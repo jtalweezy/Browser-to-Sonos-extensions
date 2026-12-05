@@ -16,6 +16,7 @@ const API_PORT = parseInt(process.env.API_PORT || '3000', 10);
 const WS_MAX_PAYLOAD_BYTES = 1024 * 1024;
 // Each ingest connection spawns an FFmpeg process; only one capture is meaningful at a time.
 const MAX_INGEST_CLIENTS = 4;
+const API_MAX_BODY_BYTES = 64 * 1024;
 
 const adapters: DeviceAdapter[] = [
   new SonosAdapter(),
@@ -204,8 +205,19 @@ function setupApi(): void {
 
     if (path === '/api/stream/start' && req.method === 'POST') {
       let body = '';
-      req.on('data', (chunk) => { body += chunk; });
+      let bodyTooLarge = false;
+      req.on('data', (chunk) => {
+        if (bodyTooLarge) return;
+        body += chunk;
+        if (body.length > API_MAX_BODY_BYTES) {
+          bodyTooLarge = true;
+          body = '';
+          res.writeHead(413);
+          res.end(JSON.stringify({ error: 'Request body too large' }), () => req.destroy());
+        }
+      });
       req.on('end', async () => {
+        if (bodyTooLarge) return;
         let responded = false;
         const sendResponse = (code: number, data: object) => {
           if (responded) return;
