@@ -12,6 +12,10 @@ import { streamLog, websocketLog, transcoderLog, getLogsRaw } from './debug-logg
 const WS_PORT = parseInt(process.env.WS_PORT || '8765', 10);
 const HTTP_STREAM_PORT = parseInt(process.env.HTTP_STREAM_PORT || '8000', 10);
 const API_PORT = parseInt(process.env.API_PORT || '3000', 10);
+// MediaRecorder emits a few KB every 250 ms; anything near this size is not capture audio.
+const WS_MAX_PAYLOAD_BYTES = 1024 * 1024;
+// Each ingest connection spawns an FFmpeg process; only one capture is meaningful at a time.
+const MAX_INGEST_CLIENTS = 4;
 
 const adapters: DeviceAdapter[] = [
   new SonosAdapter(),
@@ -89,10 +93,15 @@ function setupStreamServer(): void {
 }
 
 function setupWebSocket(): void {
-  wss = new WebSocketServer({ port: WS_PORT });
+  wss = new WebSocketServer({ port: WS_PORT, maxPayload: WS_MAX_PAYLOAD_BYTES });
   console.log(`WebSocket server on port ${WS_PORT}`);
 
   wss.on('connection', (ws) => {
+    if (wsClientCount >= MAX_INGEST_CLIENTS) {
+      websocketLog(`client rejected: ${MAX_INGEST_CLIENTS} ingest clients already connected`);
+      ws.close(1013, 'Too many ingest clients');
+      return;
+    }
     if (sonosDisconnectTimer) {
       clearTimeout(sonosDisconnectTimer);
       sonosDisconnectTimer = null;
@@ -124,9 +133,13 @@ function setupWebSocket(): void {
         if (transcoderOk) streamServer?.write(chunk);
       });
 
+      // Stop reading from the socket while FFmpeg is behind so unread audio stays in the
+      // sender's buffers instead of this process.
       ws.on('message', (data: Buffer) => {
-        if (transcoderOk) input.write(data);
+        if (!transcoderOk) return;
+        if (!input.write(data)) ws.pause();
       });
+      input.on('drain', () => ws.resume());
 
       ws.on('close', async () => {
         input.end();
