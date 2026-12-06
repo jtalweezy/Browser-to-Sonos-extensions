@@ -26,6 +26,35 @@ let streamUrl: string | null = null;
 let wsClientCount = 0;
 let sonosDisconnectTimer: ReturnType<typeof setTimeout> | null = null;
 const SONOS_DISCONNECT_GRACE_MS = 8000;
+/** Budget for one whole /api/stream/start: discovery, coordinator lookup and play. */
+const START_DEADLINE_MS = 9000;
+/**
+ * Only one playback start may run at a time; its controller cancels all of its device I/O.
+ * The slot is released only by the start that claimed it, once it has unwound.
+ */
+let startInFlight: AbortController | null = null;
+
+function cancelStartInFlight(reason: string): void {
+  startInFlight?.abort(new Error(reason));
+}
+
+function withSignal<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
+  if (signal.aborted) return Promise.reject(signal.reason);
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(signal.reason);
+    signal.addEventListener('abort', onAbort, { once: true });
+    promise.then(
+      (value) => {
+        signal.removeEventListener('abort', onAbort);
+        resolve(value);
+      },
+      (err) => {
+        signal.removeEventListener('abort', onAbort);
+        reject(err);
+      }
+    );
+  });
+}
 
 function shutdown(): void {
   if (wss) {
@@ -136,6 +165,7 @@ function setupWebSocket(): void {
           sonosDisconnectTimer = setTimeout(async () => {
             sonosDisconnectTimer = null;
             if (wsClientCount === 0 && streamUrl && connectedDeviceIds.length > 0) {
+              cancelStartInFlight('Playback start cancelled: WebSocket client gone');
               for (const adapter of adapters) {
                 await adapter.disconnect();
               }
@@ -200,6 +230,8 @@ function setupApi(): void {
           res.writeHead(code);
           res.end(JSON.stringify(data));
         };
+        let controller: AbortController | null = null;
+        let deadline: ReturnType<typeof setTimeout> | undefined;
         try {
           const { deviceIds } = JSON.parse(body || '{}');
           if (!Array.isArray(deviceIds) || deviceIds.length === 0) {
@@ -216,6 +248,17 @@ function setupApi(): void {
             sendResponse(503, { error: 'Start streaming first. Click "Start streaming" in the extension, then "Stream to selected".' });
             return;
           }
+          if (startInFlight) {
+            streamLog('start rejected: another playback start is still in progress');
+            sendResponse(409, { error: 'A playback start is already in progress. Try again when it finishes.' });
+            return;
+          }
+          const active = new AbortController();
+          controller = active;
+          startInFlight = active;
+          deadline = setTimeout(() => {
+            active.abort(new Error(`Playback start did not finish within ${START_DEADLINE_MS}ms`));
+          }, START_DEADLINE_MS);
 
           const streamHost = getStreamHostForDevices(deviceIds);
           streamUrl = `http://${streamHost}:${HTTP_STREAM_PORT}/stream.mp3`;
@@ -231,28 +274,37 @@ function setupApi(): void {
           }
 
           connectedDeviceIds = deviceIds;
+          const startUrl = streamUrl;
+          const { signal } = active;
           for (const adapter of adapters) {
-            const adapterDevices = (await adapter.discover()).filter((d) =>
+            const adapterDevices = (await withSignal(adapter.discover(), signal)).filter((d) =>
               deviceIds.includes(d.id)
             );
             if (adapterDevices.length > 0) {
               const ids = adapterDevices.map((d) => d.id);
-              await adapter.connect(streamUrl, ids);
-              await adapter.play();
+              await adapter.connect(startUrl, ids, signal);
+              await adapter.play(signal);
             }
           }
 
-          sendResponse(200, { streamUrl, deviceIds });
+          sendResponse(200, { streamUrl: startUrl, deviceIds });
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err);
           streamLog(`start error: ${msg}`);
           sendResponse(500, { error: msg });
+        } finally {
+          if (controller) {
+            clearTimeout(deadline);
+            controller.abort(new Error('Playback start finished'));
+            if (startInFlight === controller) startInFlight = null;
+          }
         }
       });
       return;
     }
 
     if (path === '/api/stream/stop' && req.method === 'POST') {
+      cancelStartInFlight('Playback start cancelled by stop');
       if (sonosDisconnectTimer) {
         clearTimeout(sonosDisconnectTimer);
         sonosDisconnectTimer = null;
