@@ -7,11 +7,21 @@ import { sonosLog, sonosError } from '../../debug-logger';
 const SSDP_MULTICAST = '239.255.255.250';
 const SSDP_PORT = 1900;
 const SONOS_SEARCH_TARGET = 'urn:schemas-upnp-org:device:ZonePlayer:1';
+const SEARCH_DURATION_MS = 5000;
+const MAX_DEVICES_PER_SEARCH = 32;
+const MAX_ROOM_NAME_RESPONSE_BYTES = 64 * 1024;
 
 interface SonosDeviceInfo {
   ip: string;
   room?: string;
 }
+
+/**
+ * At most one SSDP search runs per process. Callers that arrive while it is
+ * running share its result instead of opening another socket and another set
+ * of room-name lookups.
+ */
+let activeSearch: Promise<Device[]> | null = null;
 
 export class SonosAdapter implements DeviceAdapter {
   readonly type = 'sonos';
@@ -19,13 +29,36 @@ export class SonosAdapter implements DeviceAdapter {
   private streamUrl: string | null = null;
 
   async discover(): Promise<Device[]> {
+    if (!activeSearch) {
+      const search = this.runSearch();
+      activeSearch = search;
+      search.finally(() => {
+        if (activeSearch === search) activeSearch = null;
+      }).catch(() => {});
+    }
+    const devices = await activeSearch;
+    return devices.map((device) => ({ ...device }));
+  }
+
+  private runSearch(): Promise<Device[]> {
     return new Promise((resolve) => {
       const client = dgram.createSocket('udp4');
       const devices: Map<string, Device> = new Map();
-      const timeout = setTimeout(() => {
-        client.close();
+      const lookupAbort = new AbortController();
+      let finished = false;
+      const finish = (): void => {
+        if (finished) return;
+        finished = true;
+        clearTimeout(timeout);
+        lookupAbort.abort();
+        try {
+          client.close();
+        } catch {
+          // Already closed
+        }
         resolve(Array.from(devices.values()));
-      }, 5000);
+      };
+      const timeout = setTimeout(finish, SEARCH_DURATION_MS);
 
       const searchMessage = [
         'M-SEARCH * HTTP/1.1',
@@ -37,33 +70,37 @@ export class SonosAdapter implements DeviceAdapter {
         ''
       ].join('\r\n');
 
-      client.on('message', async (msg) => {
-        const str = msg.toString();
-        const locationMatch = str.match(/LOCATION:\s*(.+)/i);
-        if (!locationMatch) return;
-        const location = locationMatch[1].trim();
-        const url = new URL(location);
-        const ip = url.hostname;
-        const key = `${ip}:${url.port || 1400}`;
-        if (devices.has(key)) return;
+      // devices is keyed by UDP source address, and the slot is taken before any lookup starts.
+      client.on('message', (msg, rinfo) => {
+        if (finished || devices.size >= MAX_DEVICES_PER_SEARCH) return;
+        const source = rinfo.address;
+        if (devices.has(source)) return;
 
+        const locationMatch = msg.toString().match(/LOCATION:\s*(.+)/i);
+        if (!locationMatch) return;
+        let url: URL;
         try {
-          const room = await this.fetchRoomName(ip);
-          devices.set(key, {
-            id: key,
-            type: 'sonos',
-            name: room || `Sonos ${ip}`,
-            ip,
-            room: room || undefined
-          });
+          url = new URL(locationMatch[1].trim());
         } catch {
-          devices.set(key, {
-            id: key,
-            type: 'sonos',
-            name: `Sonos ${ip}`,
-            ip
-          });
+          return;
         }
+        const ip = url.hostname;
+        // A reply may only describe the host it was sent from.
+        if (ip !== source) return;
+
+        const device: Device = { id: `${ip}:${url.port || 1400}`, type: 'sonos', name: `Sonos ${ip}`, ip };
+        devices.set(source, device);
+
+        this.fetchRoomName(ip, lookupAbort.signal).then((room) => {
+          if (finished || !room) return;
+          device.name = room;
+          device.room = room;
+        }).catch(() => {});
+      });
+
+      client.on('error', (err) => {
+        sonosError(`SSDP search socket error: ${err.message}`);
+        finish();
       });
 
       client.bind(() => {
@@ -74,13 +111,59 @@ export class SonosAdapter implements DeviceAdapter {
     });
   }
 
-  private async fetchRoomName(ip: string): Promise<string | null> {
-    const fromSoap = await this.getZoneNameViaSoap(ip);
-    if (fromSoap) return fromSoap;
-    return this.fetchRoomNameFromStatus(ip);
+  private async fetchRoomName(ip: string, signal: AbortSignal): Promise<string | null> {
+    const fromSoap = await this.getZoneNameViaSoap(ip, signal);
+    if (fromSoap || signal.aborted) return fromSoap;
+    return this.fetchRoomNameFromStatus(ip, signal);
   }
 
-  private async getZoneNameViaSoap(ip: string): Promise<string | null> {
+  /**
+   * Room-name lookup request: aborted with the search, and the response body
+   * is capped so a slow or oversized reply cannot hold memory.
+   */
+  private roomNameRequest(
+    options: http.RequestOptions,
+    body: string | null,
+    signal: AbortSignal
+  ): Promise<{ statusCode: number; data: string } | null> {
+    return new Promise((resolve) => {
+      let settled = false;
+      const done = (result: { statusCode: number; data: string } | null): void => {
+        if (settled) return;
+        settled = true;
+        resolve(result);
+      };
+      if (signal.aborted) {
+        done(null);
+        return;
+      }
+      const req = http.request({ ...options, signal }, (res) => {
+        let data = '';
+        let size = 0;
+        res.on('data', (chunk: Buffer) => {
+          size += chunk.length;
+          if (size > MAX_ROOM_NAME_RESPONSE_BYTES) {
+            req.destroy();
+            done(null);
+            return;
+          }
+          data += chunk;
+        });
+        res.on('error', () => done(null));
+        res.on('aborted', () => done(null));
+        res.on('end', () => done({ statusCode: res.statusCode || 0, data }));
+      });
+      req.on('error', () => done(null));
+      req.setTimeout(3000, () => {
+        req.destroy();
+        done(null);
+      });
+      if (body !== null) req.write(body);
+      req.end();
+    });
+  }
+
+  private async getZoneNameViaSoap(ip: string, signal: AbortSignal): Promise<string | null> {
     const serviceType = 'urn:schemas-upnp-org:service:DeviceProperties:1';
     const envelope = [
       '<?xml version="1.0" encoding="utf-8"?>',
@@ -92,61 +175,39 @@ export class SonosAdapter implements DeviceAdapter {
       '</s:Envelope>'
     ].join('');
 
-    return new Promise((resolve) => {
-      const options: http.RequestOptions = {
-        hostname: ip,
-        port: 1400,
-        path: '/DeviceProperties/Control',
-        method: 'POST',
-        headers: {
-          'Content-Type': 'text/xml; charset="utf-8"',
-          'SOAPAction': `"${serviceType}#GetZoneAttributes"`,
-          'Content-Length': Buffer.byteLength(envelope)
-        }
-      };
+    const options: http.RequestOptions = {
+      hostname: ip,
+      port: 1400,
+      path: '/DeviceProperties/Control',
+      method: 'POST',
+      headers: {
+        'Content-Type': 'text/xml; charset="utf-8"',
+        'SOAPAction': `"${serviceType}#GetZoneAttributes"`,
+        'Content-Length': Buffer.byteLength(envelope)
+      }
+    };
 
-      const req = http.request(options, (res) => {
-        let data = '';
-        res.on('data', (chunk) => { data += chunk; });
-        res.on('end', () => {
-          if (res.statusCode && res.statusCode >= 200 && res.statusCode < 300) {
-            const match = data.match(/<CurrentZoneName>([^<]*)<\/CurrentZoneName>/);
-            resolve(match ? match[1].trim() || null : null);
-          } else {
-            resolve(null);
-          }
-        });
-      });
-      req.on('error', () => resolve(null));
-      req.setTimeout(3000, () => {
-        req.destroy();
-        resolve(null);
-      });
-      req.write(envelope);
-      req.end();
-    });
+    const result = await this.roomNameRequest(options, envelope, signal);
+    if (!result || result.statusCode < 200 || result.statusCode >= 300) return null;
+    const match = result.data.match(/<CurrentZoneName>([^<]*)<\/CurrentZoneName>/);
+    return match ? match[1].trim() || null : null;
   }
 
-  private async fetchRoomNameFromStatus(ip: string): Promise<string | null> {
-    return new Promise((resolve) => {
-      const req = http.get(`http://${ip}:1400/status/info`, (res) => {
-        let data = '';
-        res.on('data', (chunk) => { data += chunk; });
-        res.on('end', () => {
-          try {
-            const info = JSON.parse(data);
-            resolve(info.roomName || info.playerName || info.zoneName || null);
-          } catch {
-            resolve(null);
-          }
-        });
-      });
-      req.on('error', () => resolve(null));
-      req.setTimeout(3000, () => {
-        req.destroy();
-        resolve(null);
-      });
-    });
+  private async fetchRoomNameFromStatus(ip: string, signal: AbortSignal): Promise<string | null> {
+    const options: http.RequestOptions = {
+      hostname: ip,
+      port: 1400,
+      path: '/status/info',
+      method: 'GET'
+    };
+    const result = await this.roomNameRequest(options, null, signal);
+    if (!result) return null;
+    try {
+      const info = JSON.parse(result.data);
+      return info.roomName || info.playerName || info.zoneName || null;
+    } catch {
+      return null;
+    }
   }
 
   async connect(streamUrl: string, deviceIds: string[]): Promise<void> {
