@@ -26,6 +26,7 @@ let streamUrl: string | null = null;
 let wsClientCount = 0;
 let sonosDisconnectTimer: ReturnType<typeof setTimeout> | null = null;
 const SONOS_DISCONNECT_GRACE_MS = 8000;
+const MAX_API_BODY_CHARS = 64 * 1024;
 
 function shutdown(): void {
   if (wss) {
@@ -191,15 +192,26 @@ function setupApi(): void {
 
     if (path === '/api/stream/start' && req.method === 'POST') {
       let body = '';
-      req.on('data', (chunk) => { body += chunk; });
+      let tooLarge = false;
+      let responded = false;
+      const sendResponse = (code: number, data: object) => {
+        if (responded) return;
+        responded = true;
+        res.writeHead(code);
+        res.end(JSON.stringify(data));
+      };
+      req.on('data', (chunk) => {
+        if (tooLarge) return;
+        body += chunk;
+        if (body.length > MAX_API_BODY_CHARS) {
+          tooLarge = true;
+          body = '';
+          res.setHeader('Connection', 'close');
+          sendResponse(413, { error: 'Request body too large' });
+        }
+      });
       req.on('end', async () => {
-        let responded = false;
-        const sendResponse = (code: number, data: object) => {
-          if (responded) return;
-          responded = true;
-          res.writeHead(code);
-          res.end(JSON.stringify(data));
-        };
+        if (tooLarge) return;
         try {
           const { deviceIds } = JSON.parse(body || '{}');
           if (!Array.isArray(deviceIds) || deviceIds.length === 0) {
