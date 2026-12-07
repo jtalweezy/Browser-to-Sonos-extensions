@@ -3,6 +3,7 @@ import * as path from 'path';
 
 const MAX_LINES = 500;
 const MAX_FILE_BYTES = 100 * 1024;
+const MAX_MESSAGE_CHARS = 2048;
 const LOG_DIR = path.join(__dirname, '..', 'logs');
 const LOG_FILE = path.join(LOG_DIR, 'debug.log');
 
@@ -43,6 +44,18 @@ function openLogFile(): void {
   }
 }
 
+function readFileTail(file: string, size: number, maxBytes: number): string {
+  const length = Math.min(size, maxBytes);
+  const buf = Buffer.alloc(length);
+  const fd = fs.openSync(file, 'r');
+  try {
+    fs.readSync(fd, buf, 0, length, size - length);
+  } finally {
+    fs.closeSync(fd);
+  }
+  return buf.toString('utf8');
+}
+
 function truncateIfNeeded(): void {
   try {
     if (fs.existsSync(LOG_FILE)) {
@@ -50,8 +63,10 @@ function truncateIfNeeded(): void {
       if (stat.size > MAX_FILE_BYTES) {
         fileHandle?.end();
         fileHandle = null;
-        const content = fs.readFileSync(LOG_FILE, 'utf8');
+        const content = readFileTail(LOG_FILE, stat.size, MAX_FILE_BYTES);
         const lines = content.split('\n');
+        // The tail usually starts mid-line.
+        lines.shift();
         const keep = lines.slice(-Math.floor(MAX_FILE_BYTES / 80));
         fs.writeFileSync(LOG_FILE, keep.join('\n') + '\n', 'utf8');
         openLogFile();
@@ -62,7 +77,10 @@ function truncateIfNeeded(): void {
   }
 }
 
-function append(category: LogCategory, message: string): void {
+function append(category: LogCategory, rawMessage: string): void {
+  const message = rawMessage.length > MAX_MESSAGE_CHARS
+    ? `${rawMessage.slice(0, MAX_MESSAGE_CHARS)}... [${rawMessage.length - MAX_MESSAGE_CHARS} chars truncated]`
+    : rawMessage;
   const ts = timestamp();
   const raw = `[${ts}] [${category}] ${message}`;
   const entry: LogEntry = { ts, category, message, raw };
