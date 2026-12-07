@@ -59,20 +59,28 @@ function getStreamHost(): string {
   return 'localhost';
 }
 
-function getStreamHostForDevices(deviceIds: string[]): string {
+function ipv4Subnet(ip: string): string {
+  return ip.split('.').slice(0, 3).join('.');
+}
+
+/**
+ * Only pass devices returned by discovery. The chosen interface address is
+ * sent back to the API caller, so matching against caller-supplied ids would
+ * let any caller probe which subnets this host is attached to.
+ */
+function getStreamHostForDevices(devices: Device[]): string {
   const override = process.env.STREAM_HOST;
   if (override) return override;
-  const deviceIps = deviceIds.map((id) => id.split(':')[0]).filter(Boolean);
+  const deviceIps = devices.map((d) => d.ip).filter(Boolean);
   if (deviceIps.length === 0) return getStreamHost();
-  const deviceSubnet = deviceIps[0].split('.').slice(0, 3).join('.');
+  const deviceSubnet = ipv4Subnet(deviceIps[0]);
   const interfaces = os.networkInterfaces();
   for (const name of Object.keys(interfaces)) {
     const iface = interfaces[name];
     if (!iface) continue;
     for (const config of iface) {
       if (config.family === 'IPv4' && !config.internal && config.address) {
-        const ourSubnet = config.address.split('.').slice(0, 3).join('.');
-        if (ourSubnet === deviceSubnet) {
+        if (ipv4Subnet(config.address) === deviceSubnet) {
           return config.address;
         }
       }
@@ -202,10 +210,15 @@ function setupApi(): void {
         };
         try {
           const { deviceIds } = JSON.parse(body || '{}');
-          if (!Array.isArray(deviceIds) || deviceIds.length === 0) {
+          if (
+            !Array.isArray(deviceIds) ||
+            deviceIds.length === 0 ||
+            !deviceIds.every((id) => typeof id === 'string')
+          ) {
             sendResponse(400, { error: 'deviceIds required' });
             return;
           }
+          const requestedIds = new Set<string>(deviceIds);
 
           if (!streamServer) {
             sendResponse(503, { error: 'Stream server not ready' });
@@ -217,32 +230,39 @@ function setupApi(): void {
             return;
           }
 
-          const streamHost = getStreamHostForDevices(deviceIds);
-          streamUrl = `http://${streamHost}:${HTTP_STREAM_PORT}/stream.mp3`;
-          const coordinatorIps = deviceIds.map((id) => id.split(':')[0]).join(', ');
-          console.log(`[stream/start] deviceIds=${deviceIds.join(',')} streamUrl=${streamUrl} (Sonos will connect from ${coordinatorIps})`);
-          const deviceSubnet = deviceIds[0]?.split(':')[0]?.split('.').slice(0, 3).join('.') || '';
-          const hostSubnet = streamHost.split('.').slice(0, 3).join('.');
-          if (deviceSubnet && hostSubnet !== deviceSubnet) {
+          const targets: Array<{ adapter: DeviceAdapter; devices: Device[] }> = [];
+          for (const adapter of adapters) {
+            const devices = (await adapter.discover()).filter((d) => requestedIds.has(d.id));
+            if (devices.length > 0) targets.push({ adapter, devices });
+          }
+          const targetDevices = targets.flatMap((t) => t.devices);
+          if (targetDevices.length === 0) {
+            streamLog('start rejected: none of the requested devices were discovered');
+            sendResponse(404, { error: 'None of the selected devices were found. Refresh the device list and try again.' });
+            return;
+          }
+
+          const targetIds = targetDevices.map((d) => d.id);
+          const streamHost = getStreamHostForDevices(targetDevices);
+          const targetStreamUrl = `http://${streamHost}:${HTTP_STREAM_PORT}/stream.mp3`;
+          const coordinatorIps = targetDevices.map((d) => d.ip).join(', ');
+          console.log(`[stream/start] deviceIds=${targetIds.join(',')} streamUrl=${targetStreamUrl} (Sonos will connect from ${coordinatorIps})`);
+          const deviceSubnet = targetDevices[0].ip ? ipv4Subnet(targetDevices[0].ip) : '';
+          if (deviceSubnet && ipv4Subnet(streamHost) !== deviceSubnet) {
             streamLog(`start Stream host ${streamHost} on different subnet than Sonos (${deviceSubnet}.x). Set STREAM_HOST`);
           }
           if (streamHost === 'localhost' || streamHost === '127.0.0.1') {
             streamLog('start Stream host is localhost. Sonos cannot reach it. Set STREAM_HOST to LAN IP');
           }
 
-          connectedDeviceIds = deviceIds;
-          for (const adapter of adapters) {
-            const adapterDevices = (await adapter.discover()).filter((d) =>
-              deviceIds.includes(d.id)
-            );
-            if (adapterDevices.length > 0) {
-              const ids = adapterDevices.map((d) => d.id);
-              await adapter.connect(streamUrl, ids);
-              await adapter.play();
-            }
+          streamUrl = targetStreamUrl;
+          connectedDeviceIds = targetIds;
+          for (const { adapter, devices } of targets) {
+            await adapter.connect(targetStreamUrl, devices.map((d) => d.id));
+            await adapter.play();
           }
 
-          sendResponse(200, { streamUrl, deviceIds });
+          sendResponse(200, { streamUrl: targetStreamUrl, deviceIds: targetIds });
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err);
           streamLog(`start error: ${msg}`);
