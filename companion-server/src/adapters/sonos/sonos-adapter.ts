@@ -7,6 +7,60 @@ import { sonosLog, sonosError } from '../../debug-logger';
 const SSDP_MULTICAST = '239.255.255.250';
 const SSDP_PORT = 1900;
 const SONOS_SEARCH_TARGET = 'urn:schemas-upnp-org:device:ZonePlayer:1';
+// Responses come from whatever host answered SSDP, so they are untrusted.
+const MAX_RESPONSE_BYTES = 64 * 1024;
+const MAX_FIELD_CHARS = 256;
+// Playback retries many requests back to back; slow down against a device
+// that keeps sending oversized replies.
+const OVERSIZED_RESPONSE_BACKOFF_MS = 100;
+const MAX_DISCOVERED_DEVICES = 64;
+
+/**
+ * Read at most MAX_RESPONSE_BYTES of a device response. When the limit is hit,
+ * the socket is destroyed and, after it has closed and a short backoff, onBody
+ * receives the prefix read so far. onBody is called exactly once.
+ */
+function readCappedBody(
+  req: http.ClientRequest,
+  res: http.IncomingMessage,
+  onBody: (body: string) => void
+): void {
+  const chunks: Buffer[] = [];
+  let received = 0;
+  let capped = false;
+  let done = false;
+  const finish = () => {
+    if (done) return;
+    done = true;
+    const body = Buffer.concat(chunks, received).toString('utf8');
+    chunks.length = 0;
+    if (capped) {
+      setTimeout(() => onBody(body), OVERSIZED_RESPONSE_BACKOFF_MS);
+    } else {
+      onBody(body);
+    }
+  };
+  res.on('data', (chunk: Buffer) => {
+    if (capped) return;
+    const room = MAX_RESPONSE_BYTES - received;
+    if (chunk.length >= room) {
+      chunks.push(chunk.subarray(0, room));
+      received += room;
+      capped = true;
+      req.destroy();
+      return;
+    }
+    chunks.push(chunk);
+    received += chunk.length;
+  });
+  res.on('end', finish);
+  res.on('error', finish);
+  res.on('close', finish);
+}
+
+function clampField(value: string): string {
+  return value.length > MAX_FIELD_CHARS ? value.slice(0, MAX_FIELD_CHARS) : value;
+}
 
 interface SonosDeviceInfo {
   ip: string;
@@ -17,11 +71,23 @@ export class SonosAdapter implements DeviceAdapter {
   readonly type = 'sonos';
   private connectedDevices: Map<string, SonosDeviceInfo> = new Map();
   private streamUrl: string | null = null;
+  private discovery: Promise<Device[]> | null = null;
 
-  async discover(): Promise<Device[]> {
+  /** Concurrent callers share one in-flight SSDP search. */
+  discover(): Promise<Device[]> {
+    if (!this.discovery) {
+      this.discovery = this.runDiscovery().finally(() => {
+        this.discovery = null;
+      });
+    }
+    return this.discovery;
+  }
+
+  private runDiscovery(): Promise<Device[]> {
     return new Promise((resolve) => {
       const client = dgram.createSocket('udp4');
       const devices: Map<string, Device> = new Map();
+      const probedIps = new Set<string>();
       const timeout = setTimeout(() => {
         client.close();
         resolve(Array.from(devices.values()));
@@ -42,10 +108,18 @@ export class SonosAdapter implements DeviceAdapter {
         const locationMatch = str.match(/LOCATION:\s*(.+)/i);
         if (!locationMatch) return;
         const location = locationMatch[1].trim();
-        const url = new URL(location);
+        let url: URL;
+        try {
+          url = new URL(location);
+        } catch {
+          return;
+        }
         const ip = url.hostname;
         const key = `${ip}:${url.port || 1400}`;
-        if (devices.has(key)) return;
+        // Room lookups always go to ip:1400, so probe each IP once and bound
+        // how many lookups one search can start.
+        if (probedIps.has(ip) || probedIps.size >= MAX_DISCOVERED_DEVICES) return;
+        probedIps.add(ip);
 
         try {
           const room = await this.fetchRoomName(ip);
@@ -106,12 +180,10 @@ export class SonosAdapter implements DeviceAdapter {
       };
 
       const req = http.request(options, (res) => {
-        let data = '';
-        res.on('data', (chunk) => { data += chunk; });
-        res.on('end', () => {
+        readCappedBody(req, res, (data) => {
           if (res.statusCode && res.statusCode >= 200 && res.statusCode < 300) {
             const match = data.match(/<CurrentZoneName>([^<]*)<\/CurrentZoneName>/);
-            resolve(match ? match[1].trim() || null : null);
+            resolve(match ? clampField(match[1].trim()) || null : null);
           } else {
             resolve(null);
           }
@@ -130,12 +202,11 @@ export class SonosAdapter implements DeviceAdapter {
   private async fetchRoomNameFromStatus(ip: string): Promise<string | null> {
     return new Promise((resolve) => {
       const req = http.get(`http://${ip}:1400/status/info`, (res) => {
-        let data = '';
-        res.on('data', (chunk) => { data += chunk; });
-        res.on('end', () => {
+        readCappedBody(req, res, (data) => {
           try {
             const info = JSON.parse(data);
-            resolve(info.roomName || info.playerName || info.zoneName || null);
+            const name = info.roomName || info.playerName || info.zoneName;
+            resolve(typeof name === 'string' && name ? clampField(name) : null);
           } catch {
             resolve(null);
           }
@@ -241,9 +312,7 @@ export class SonosAdapter implements DeviceAdapter {
       };
 
       const req = http.request(options, (res) => {
-        let data = '';
-        res.on('data', (chunk) => { data += chunk; });
-        res.on('end', () => {
+        readCappedBody(req, res, (data) => {
           if (res.statusCode && res.statusCode >= 200 && res.statusCode < 300) {
             const m = data.match(/<ZoneGroupState>([\s\S]*?)<\/ZoneGroupState>/);
             let xml = m ? m[1] : null;
@@ -421,12 +490,10 @@ export class SonosAdapter implements DeviceAdapter {
       };
 
       const req = http.request(options, (res) => {
-        let data = '';
-        res.on('data', (chunk) => { data += chunk; });
-        res.on('end', () => {
+        readCappedBody(req, res, (data) => {
           if (res.statusCode && res.statusCode >= 200 && res.statusCode < 300) {
             const m = data.match(/<CurrentTransportState>([^<]+)<\/CurrentTransportState>/);
-            resolve(m ? m[1].trim() : null);
+            resolve(m ? clampField(m[1].trim()) : null);
           } else {
             resolve(null);
           }
@@ -469,14 +536,12 @@ export class SonosAdapter implements DeviceAdapter {
       };
 
       const req = http.request(options, (res) => {
-        let data = '';
-        res.on('data', (chunk) => { data += chunk; });
-        res.on('end', () => {
+        readCappedBody(req, res, (data) => {
           if (res.statusCode && res.statusCode >= 200 && res.statusCode < 300) {
             const uri = (data.match(/<CurrentURI>([^<]*)<\/CurrentURI>/) || [])[1] || '';
             const nrTracks = (data.match(/<NrTracks>([^<]*)<\/NrTracks>/) || [])[1] || '';
             const mediaDuration = (data.match(/<MediaDuration>([^<]*)<\/MediaDuration>/) || [])[1] || '';
-            resolve({ uri, nrTracks, mediaDuration });
+            resolve({ uri: clampField(uri), nrTracks: clampField(nrTracks), mediaDuration: clampField(mediaDuration) });
           } else {
             resolve(null);
           }
@@ -581,27 +646,36 @@ export class SonosAdapter implements DeviceAdapter {
         }
       };
 
+      let settled = false;
+      const settle = (err?: Error) => {
+        if (settled) return;
+        settled = true;
+        if (err) reject(err);
+        else resolve();
+      };
+
       const req = http.request(options, (res) => {
-        let data = '';
-        res.on('data', (chunk) => { data += chunk; });
-        res.on('end', () => {
+        readCappedBody(req, res, (data) => {
           if (res.statusCode && res.statusCode >= 200 && res.statusCode < 300) {
-            resolve();
+            settle();
           } else {
-            const msg = `SOAP ${action} failed: ${res.statusCode} - ${data}`;
+            // Report only the status and numeric UPnP code; the raw body is untrusted.
+            const code = data.match(/<errorCode>\s*(\d{1,6})\s*<\/errorCode>/);
+            const msg = `SOAP ${action} failed: HTTP ${res.statusCode}${code ? ` (UPnP error ${code[1]})` : ''}`;
             sonosError(msg);
-            reject(new Error(msg));
+            settle(new Error(msg));
           }
         });
       });
 
       req.on('error', (err) => {
-        sonosError(`SOAP ${action} to ${ip} failed: ${err.message}`);
-        reject(err);
+        if (settled) return;
+        sonosError(`SOAP ${action} to ${ip} failed: ${clampField(err.message)}`);
+        settle(err);
       });
       req.setTimeout(10000, () => {
         req.destroy();
-        reject(new Error(`SOAP ${action} timed out`));
+        settle(new Error(`SOAP ${action} timed out`));
       });
       req.write(envelope);
       req.end();
