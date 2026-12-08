@@ -10,6 +10,11 @@ const MP3_SILENCE_FRAME = Buffer.from([
 
 const FAKE_CONTENT_LENGTH = 1073741824;
 
+// A real-time player drains the live stream as fast as it is produced, so a
+// listener whose unsent backlog exceeds this (~30 s at 128 kbps) is dropped.
+const MAX_CLIENT_BACKLOG_BYTES = 512 * 1024;
+const MAX_STREAM_CLIENTS = 32;
+
 export class StreamServer {
   private server: http.Server | null = null;
   private clients: http.ServerResponse[] = [];
@@ -37,6 +42,12 @@ export class StreamServer {
             return;
           }
           if (req.method === 'GET') {
+            if (this.clients.length >= MAX_STREAM_CLIENTS) {
+              streamLog(`GET rejected from ${clientIp}: ${MAX_STREAM_CLIENTS} listeners already connected`);
+              res.writeHead(503);
+              res.end();
+              return;
+            }
             // Live stream: ignore Range. Sonos may send Range: bytes=X-; returning 416
             // causes 402. Always stream from start.
             const headers: Record<string, string> = {
@@ -72,6 +83,12 @@ export class StreamServer {
   write(chunk: Buffer): void {
     const toRemove: number[] = [];
     this.clients.forEach((res, i) => {
+      if (res.writableLength > MAX_CLIENT_BACKLOG_BYTES) {
+        streamLog(`dropping listener ${res.socket?.remoteAddress || 'unknown'}: not reading the stream`);
+        res.destroy();
+        toRemove.push(i);
+        return;
+      }
       try {
         res.write(chunk);
       } catch {

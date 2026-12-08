@@ -1,6 +1,6 @@
 import * as http from 'http';
 import * as os from 'os';
-import { WebSocketServer } from 'ws';
+import { WebSocketServer, ServerOptions } from 'ws';
 import { createTranscoder, checkFfmpegAvailable } from './transcoder';
 import { StreamServer } from './stream-server';
 import { SonosAdapter } from './adapters/sonos/sonos-adapter';
@@ -26,6 +26,19 @@ let streamUrl: string | null = null;
 let wsClientCount = 0;
 let sonosDisconnectTimer: ReturnType<typeof setTimeout> | null = null;
 const SONOS_DISCONNECT_GRACE_MS = 8000;
+
+// The extension sends one unfragmented MediaRecorder chunk (a few KB) every
+// 250 ms, so these limits leave ample headroom while bounding per-client memory.
+const WS_MAX_PAYLOAD_BYTES = 256 * 1024;
+const WS_MAX_FRAGMENTS = 64;
+const WS_MAX_BUFFERED_CHUNKS = 4096;
+const WS_MAX_CLIENTS = 4;
+
+// maxFragments and maxBufferedChunks exist in ws >= 8.23 but not in @types/ws.
+interface AudioIngestServerOptions extends ServerOptions {
+  maxFragments: number;
+  maxBufferedChunks: number;
+}
 
 function shutdown(): void {
   if (wss) {
@@ -89,10 +102,21 @@ function setupStreamServer(): void {
 }
 
 function setupWebSocket(): void {
-  wss = new WebSocketServer({ port: WS_PORT });
+  const options: AudioIngestServerOptions = {
+    port: WS_PORT,
+    maxPayload: WS_MAX_PAYLOAD_BYTES,
+    maxFragments: WS_MAX_FRAGMENTS,
+    maxBufferedChunks: WS_MAX_BUFFERED_CHUNKS
+  };
+  wss = new WebSocketServer(options);
   console.log(`WebSocket server on port ${WS_PORT}`);
 
   wss.on('connection', (ws) => {
+    if (wss && wss.clients.size > WS_MAX_CLIENTS) {
+      websocketLog(`client rejected: more than ${WS_MAX_CLIENTS} clients connected`);
+      ws.close(1013, 'Too many clients');
+      return;
+    }
     if (sonosDisconnectTimer) {
       clearTimeout(sonosDisconnectTimer);
       sonosDisconnectTimer = null;
@@ -125,7 +149,11 @@ function setupWebSocket(): void {
       });
 
       ws.on('message', (data: Buffer) => {
-        if (transcoderOk) input.write(data);
+        if (!transcoderOk) return;
+        if (!input.write(data) && !ws.isPaused) {
+          ws.pause();
+          input.once('drain', () => ws.resume());
+        }
       });
 
       ws.on('close', async () => {
