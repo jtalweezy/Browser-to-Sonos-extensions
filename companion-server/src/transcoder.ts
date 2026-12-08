@@ -35,6 +35,19 @@ export function createTranscoder(): { input: PassThrough; output: NodeJS.Readabl
 
   input.pipe(ffmpeg.stdin);
 
+  // EPIPE here (FFmpeg exited, e.g. on invalid input) must not crash the process.
+  ffmpeg.stdin.on('error', (err) => {
+    input.unpipe(ffmpeg.stdin);
+    input.emit('error', err);
+  });
+
+  ffmpeg.on('exit', (code) => {
+    if (code !== 0 && !input.writableEnded) {
+      input.unpipe(ffmpeg.stdin);
+      input.emit('error', new Error(`FFmpeg exited with code ${code}`));
+    }
+  });
+
   ffmpeg.stderr?.on('data', () => {
     // Suppress stderr; errors surface via handleTranscoderError
   });
