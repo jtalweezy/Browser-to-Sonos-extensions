@@ -8,6 +8,13 @@ const SSDP_MULTICAST = '239.255.255.250';
 const SSDP_PORT = 1900;
 const SONOS_SEARCH_TARGET = 'urn:schemas-upnp-org:device:ZonePlayer:1';
 
+export class PlaybackCancelledError extends Error {
+  constructor() {
+    super('Playback cancelled by stop');
+    this.name = 'PlaybackCancelledError';
+  }
+}
+
 interface SonosDeviceInfo {
   ip: string;
   room?: string;
@@ -17,6 +24,9 @@ export class SonosAdapter implements DeviceAdapter {
   readonly type = 'sonos';
   private connectedDevices: Map<string, SonosDeviceInfo> = new Map();
   private streamUrl: string | null = null;
+  // Bumped by connect() and disconnect(); in-flight playback bound to an older
+  // value must stop issuing speaker commands.
+  private session = 0;
 
   async discover(): Promise<Device[]> {
     return new Promise((resolve) => {
@@ -150,9 +160,11 @@ export class SonosAdapter implements DeviceAdapter {
   }
 
   async connect(streamUrl: string, deviceIds: string[]): Promise<void> {
+    const session = ++this.session;
     this.streamUrl = streamUrl;
     this.connectedDevices.clear();
     const coordinatorIds = await this.filterToCoordinators(deviceIds);
+    this.ensureSession(session);
     for (const id of coordinatorIds) {
       const [ip] = id.split(':');
       this.connectedDevices.set(id, { ip });
@@ -276,22 +288,27 @@ export class SonosAdapter implements DeviceAdapter {
   ];
 
   async play(): Promise<void> {
-    if (!this.streamUrl) return;
+    const session = this.session;
+    const streamUrl = this.streamUrl;
+    if (!streamUrl) return;
+    const devices = Array.from(this.connectedDevices.values());
     const metaOrder: boolean[] = [true, false];
-    for (const [, info] of this.connectedDevices) {
+    for (const info of devices) {
       let lastError: Error | null = null;
       let success = false;
       for (const useMeta of metaOrder) {
         for (let i = 0; i < this.URI_FORMATS.length; i++) {
-          const uri = this.URI_FORMATS[i](this.streamUrl);
+          const uri = this.URI_FORMATS[i](streamUrl);
           try {
             sonosLog(`SetAVTransportURI to ${info.ip} uriFormat=${i + 1} meta=${useMeta} uri=${uri}`);
             try {
-              await this.soapRequest(info.ip, 'AVTransport', 'Stop', '<InstanceID>0</InstanceID>');
-            } catch {
-              // Ignore Stop errors (e.g. already stopped)
+              await this.sessionSoapRequest(session, info.ip, 'Stop', '<InstanceID>0</InstanceID>');
+            } catch (stopErr) {
+              if (stopErr instanceof PlaybackCancelledError) throw stopErr;
+              // Ignore other Stop errors (e.g. already stopped)
             }
             await this.delay(300);
+            this.ensureSession(session);
             await this.setAVTransportURI(info.ip, uri, useMeta);
             await this.waitForTransportReady(info.ip);
             const mediaInfo = await this.getMediaInfo(info.ip);
@@ -301,7 +318,7 @@ export class SonosAdapter implements DeviceAdapter {
             for (let playAttempt = 0; playAttempt < 4; playAttempt++) {
               await this.delay(playAttempt === 0 ? 12000 : 3000);
               try {
-                await this.soapRequest(info.ip, 'AVTransport', 'Play', playBody);
+                await this.sessionSoapRequest(session, info.ip, 'Play', playBody);
                 const playing = await this.pollUntilPlaying(info.ip, 5);
                 if (playing) {
                   playSucceeded = true;
@@ -310,6 +327,7 @@ export class SonosAdapter implements DeviceAdapter {
                 }
                 if (playAttempt < 3) sonosLog(`Play sent but not PLAYING, retrying...`);
               } catch (playErr) {
+                if (playErr instanceof PlaybackCancelledError) throw playErr;
                 if (playAttempt < 3) {
                   sonosLog(`Play attempt ${playAttempt + 1} failed, retrying in 3s...`);
                 } else {
@@ -321,6 +339,7 @@ export class SonosAdapter implements DeviceAdapter {
             success = true;
             break;
           } catch (err) {
+            if (err instanceof PlaybackCancelledError) throw err;
             lastError = err instanceof Error ? err : new Error(String(err));
             sonosLog(`SetAVTransportURI/Play failed for ${info.ip}, trying next`);
           }
@@ -328,39 +347,10 @@ export class SonosAdapter implements DeviceAdapter {
         if (success) break;
       }
       if (!success) {
-        sonosLog(`Trying AddURIToQueue fallback for ${info.ip}`);
-        const queueSuccess = await this.tryAddURIToQueuePlay(info.ip);
-        if (queueSuccess) return;
-        if (lastError) throw lastError;
+        // Never fall back to the speaker queue: the queue is the listener's
+        // playlist and the companion cannot restore it.
+        throw lastError || new Error(`Playback did not start on ${info.ip}`);
       }
-    }
-  }
-
-  private async tryAddURIToQueuePlay(ip: string): Promise<boolean> {
-    const uri = this.URI_FORMATS[0](this.streamUrl!);
-    const metadata = this.buildStreamMetadata();
-    const addBody = [
-      '<InstanceID>0</InstanceID>',
-      `<EnqueuedURI>${this.escapeXml(uri)}</EnqueuedURI>`,
-      `<EnqueuedURIMetaData>${this.escapeXml(metadata)}</EnqueuedURIMetaData>`,
-      '<DesiredFirstTrackNumberEnqueued>1</DesiredFirstTrackNumberEnqueued>',
-      '<EnqueueAsNext>0</EnqueueAsNext>'
-    ].join('');
-    try {
-      await this.soapRequest(ip, 'AVTransport', 'Stop', '<InstanceID>0</InstanceID>');
-      await this.delay(300);
-      try {
-        await this.soapRequest(ip, 'AVTransport', 'RemoveAllTracksFromQueue', '<InstanceID>0</InstanceID>');
-      } catch {
-        // Ignore if not supported
-      }
-      await this.soapRequest(ip, 'AVTransport', 'AddURIToQueue', addBody);
-      await this.delay(3000);
-      await this.soapRequest(ip, 'AVTransport', 'Play', '<InstanceID>0</InstanceID><Speed>1</Speed>');
-      sonosLog(`AddURIToQueue+Play succeeded for ${ip}`);
-      return true;
-    } catch {
-      return false;
     }
   }
 
@@ -496,6 +486,17 @@ export class SonosAdapter implements DeviceAdapter {
     return new Promise((resolve) => setTimeout(resolve, ms));
   }
 
+  private ensureSession(session: number): void {
+    if (session !== this.session) {
+      throw new PlaybackCancelledError();
+    }
+  }
+
+  private async sessionSoapRequest(session: number, ip: string, action: string, body: string): Promise<void> {
+    this.ensureSession(session);
+    await this.soapRequest(ip, 'AVTransport', action, body);
+  }
+
   async pause(): Promise<void> {
     for (const [, info] of this.connectedDevices) {
       await this.soapRequest(info.ip, 'AVTransport', 'Pause', '<InstanceID>0</InstanceID>');
@@ -503,15 +504,17 @@ export class SonosAdapter implements DeviceAdapter {
   }
 
   async disconnect(): Promise<void> {
-    for (const [, info] of this.connectedDevices) {
+    this.session++;
+    const devices = Array.from(this.connectedDevices.values());
+    this.connectedDevices.clear();
+    this.streamUrl = null;
+    for (const info of devices) {
       try {
         await this.soapRequest(info.ip, 'AVTransport', 'Stop', '<InstanceID>0</InstanceID>');
       } catch {
         // Ignore errors on disconnect
       }
     }
-    this.connectedDevices.clear();
-    this.streamUrl = null;
   }
 
   private buildStreamMetadata(): string {
