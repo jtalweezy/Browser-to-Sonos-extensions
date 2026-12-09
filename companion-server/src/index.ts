@@ -3,7 +3,7 @@ import * as os from 'os';
 import { WebSocketServer } from 'ws';
 import { createTranscoder, checkFfmpegAvailable } from './transcoder';
 import { StreamServer } from './stream-server';
-import { SonosAdapter } from './adapters/sonos/sonos-adapter';
+import { SonosAdapter, PlaybackCancelledError } from './adapters/sonos/sonos-adapter';
 import { UnifiAdapter } from './adapters/unifi/unifi-adapter';
 import { Device, StreamStatus } from './types';
 import { DeviceAdapter } from './adapters/types';
@@ -23,6 +23,8 @@ let wss: WebSocketServer | null = null;
 let apiServer: http.Server | null = null;
 let connectedDeviceIds: string[] = [];
 let streamUrl: string | null = null;
+// Bumped on every start and stop so a stop cancels any start still in flight.
+let streamSession = 0;
 let wsClientCount = 0;
 let sonosDisconnectTimer: ReturnType<typeof setTimeout> | null = null;
 const SONOS_DISCONNECT_GRACE_MS = 8000;
@@ -59,20 +61,27 @@ function getStreamHost(): string {
   return 'localhost';
 }
 
-function getStreamHostForDevices(deviceIds: string[]): string {
+function subnetOf(ip: string): string {
+  return ip.split('.').slice(0, 3).join('.');
+}
+
+/**
+ * Pick the stream host from an interface that shares a subnet with a speaker
+ * returned by discovery. Callers must pass discovered devices, never raw
+ * request ids, so a client cannot steer the address speakers are told to fetch.
+ */
+function getStreamHostForDevices(discovered: Device[]): string {
   const override = process.env.STREAM_HOST;
   if (override) return override;
-  const deviceIps = deviceIds.map((id) => id.split(':')[0]).filter(Boolean);
-  if (deviceIps.length === 0) return getStreamHost();
-  const deviceSubnet = deviceIps[0].split('.').slice(0, 3).join('.');
+  const deviceSubnets = new Set(discovered.map((d) => subnetOf(d.ip)));
+  if (deviceSubnets.size === 0) return getStreamHost();
   const interfaces = os.networkInterfaces();
   for (const name of Object.keys(interfaces)) {
     const iface = interfaces[name];
     if (!iface) continue;
     for (const config of iface) {
       if (config.family === 'IPv4' && !config.internal && config.address) {
-        const ourSubnet = config.address.split('.').slice(0, 3).join('.');
-        if (ourSubnet === deviceSubnet) {
+        if (deviceSubnets.has(subnetOf(config.address))) {
           return config.address;
         }
       }
@@ -136,6 +145,7 @@ function setupWebSocket(): void {
           sonosDisconnectTimer = setTimeout(async () => {
             sonosDisconnectTimer = null;
             if (wsClientCount === 0 && streamUrl && connectedDeviceIds.length > 0) {
+              streamSession++;
               for (const adapter of adapters) {
                 await adapter.disconnect();
               }
@@ -217,33 +227,58 @@ function setupApi(): void {
             return;
           }
 
-          const streamHost = getStreamHostForDevices(deviceIds);
-          streamUrl = `http://${streamHost}:${HTTP_STREAM_PORT}/stream.mp3`;
-          const coordinatorIps = deviceIds.map((id) => id.split(':')[0]).join(', ');
-          console.log(`[stream/start] deviceIds=${deviceIds.join(',')} streamUrl=${streamUrl} (Sonos will connect from ${coordinatorIps})`);
-          const deviceSubnet = deviceIds[0]?.split(':')[0]?.split('.').slice(0, 3).join('.') || '';
-          const hostSubnet = streamHost.split('.').slice(0, 3).join('.');
-          if (deviceSubnet && hostSubnet !== deviceSubnet) {
-            streamLog(`start Stream host ${streamHost} on different subnet than Sonos (${deviceSubnet}.x). Set STREAM_HOST`);
-          }
-          if (streamHost === 'localhost' || streamHost === '127.0.0.1') {
-            streamLog('start Stream host is localhost. Sonos cannot reach it. Set STREAM_HOST to LAN IP');
-          }
-
-          connectedDeviceIds = deviceIds;
+          const session = ++streamSession;
+          const targets: Array<{ adapter: DeviceAdapter; devices: Device[] }> = [];
           for (const adapter of adapters) {
             const adapterDevices = (await adapter.discover()).filter((d) =>
               deviceIds.includes(d.id)
             );
             if (adapterDevices.length > 0) {
-              const ids = adapterDevices.map((d) => d.id);
-              await adapter.connect(streamUrl, ids);
-              await adapter.play();
+              targets.push({ adapter, devices: adapterDevices });
             }
           }
+          if (session !== streamSession) {
+            sendResponse(409, { error: 'Stream was stopped before it started' });
+            return;
+          }
+          const discovered = targets.flatMap((t) => t.devices);
+          if (discovered.length === 0) {
+            sendResponse(404, { error: 'None of the requested devices were discovered' });
+            return;
+          }
 
-          sendResponse(200, { streamUrl, deviceIds });
+          const streamHost = getStreamHostForDevices(discovered);
+          const sessionStreamUrl = `http://${streamHost}:${HTTP_STREAM_PORT}/stream.mp3`;
+          const discoveredIds = discovered.map((d) => d.id);
+          const coordinatorIps = discovered.map((d) => d.ip).join(', ');
+          console.log(`[stream/start] deviceIds=${discoveredIds.join(',')} streamUrl=${sessionStreamUrl} (Sonos will connect from ${coordinatorIps})`);
+          const hostSubnet = subnetOf(streamHost);
+          if (!discovered.some((d) => subnetOf(d.ip) === hostSubnet)) {
+            streamLog(`start Stream host ${streamHost} on different subnet than selected speakers. Set STREAM_HOST`);
+          }
+          if (streamHost === 'localhost' || streamHost === '127.0.0.1') {
+            streamLog('start Stream host is localhost. Sonos cannot reach it. Set STREAM_HOST to LAN IP');
+          }
+
+          streamUrl = sessionStreamUrl;
+          connectedDeviceIds = discoveredIds;
+          for (const { adapter, devices } of targets) {
+            if (session !== streamSession) break;
+            await adapter.connect(sessionStreamUrl, devices.map((d) => d.id));
+            if (session !== streamSession) break;
+            await adapter.play();
+          }
+          if (session !== streamSession) {
+            sendResponse(409, { error: 'Stream was stopped before it started' });
+            return;
+          }
+
+          sendResponse(200, { streamUrl: sessionStreamUrl, deviceIds: discoveredIds });
         } catch (err) {
+          if (err instanceof PlaybackCancelledError) {
+            sendResponse(409, { error: 'Stream was stopped before it started' });
+            return;
+          }
           const msg = err instanceof Error ? err.message : String(err);
           streamLog(`start error: ${msg}`);
           sendResponse(500, { error: msg });
@@ -253,6 +288,7 @@ function setupApi(): void {
     }
 
     if (path === '/api/stream/stop' && req.method === 'POST') {
+      streamSession++;
       if (sonosDisconnectTimer) {
         clearTimeout(sonosDisconnectTimer);
         sonosDisconnectTimer = null;
