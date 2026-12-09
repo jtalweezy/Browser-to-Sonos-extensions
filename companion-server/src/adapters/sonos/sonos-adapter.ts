@@ -17,6 +17,8 @@ export class SonosAdapter implements DeviceAdapter {
   readonly type = 'sonos';
   private connectedDevices: Map<string, SonosDeviceInfo> = new Map();
   private streamUrl: string | null = null;
+  /** Hosts that answered the last SSDP search from their own address. */
+  private discoveredHosts: Set<string> = new Set();
 
   async discover(): Promise<Device[]> {
     return new Promise((resolve) => {
@@ -24,7 +26,9 @@ export class SonosAdapter implements DeviceAdapter {
       const devices: Map<string, Device> = new Map();
       const timeout = setTimeout(() => {
         client.close();
-        resolve(Array.from(devices.values()));
+        const found = Array.from(devices.values());
+        this.discoveredHosts = new Set(found.map((d) => d.ip).filter((ip): ip is string => !!ip));
+        resolve(found);
       }, 5000);
 
       const searchMessage = [
@@ -162,16 +166,62 @@ export class SonosAdapter implements DeviceAdapter {
   /**
    * Get ZoneGroupState and return only coordinator IDs. Sending SetAVTransportURI
    * to a satellite (non-coordinator) in a group causes error 1023.
+   *
+   * The topology document comes from a device on the network, so a coordinator
+   * address taken from it is used only when that host answered discovery itself
+   * and its own topology confirms it coordinates the selected speaker. Otherwise
+   * the selected speaker address is kept.
    */
   private async filterToCoordinators(deviceIds: string[]): Promise<string[]> {
     if (deviceIds.length === 0) return [];
     const firstIp = deviceIds[0].split(':')[0];
     const xml = await this.getZoneGroupState(firstIp);
-    if (!xml) return deviceIds;
+    const ipToCoordinatorIp = xml ? this.parseCoordinatorMap(xml) : new Map<string, string>();
+    const discovered = this.discoveredHosts;
+    const confirmations = new Map<string, Promise<Map<string, string>>>();
 
+    const seen = new Set<string>();
+    const result: string[] = [];
+    for (const id of deviceIds) {
+      const ip = id.split(':')[0];
+      let coordIp = ip;
+      const claimed = ipToCoordinatorIp.get(ip);
+      if (claimed && claimed !== ip) {
+        if (!discovered.has(claimed)) {
+          sonosLog(`Ignoring coordinator ${claimed} for ${ip}: not a discovered speaker`);
+        } else {
+          let pending = confirmations.get(claimed);
+          if (!pending) {
+            pending = this.getZoneGroupState(claimed).then((x) =>
+              x ? this.parseCoordinatorMap(x) : new Map<string, string>()
+            );
+            confirmations.set(claimed, pending);
+          }
+          const confirmed = await pending;
+          if (confirmed.get(ip) === claimed) {
+            coordIp = claimed;
+          } else {
+            sonosLog(`Ignoring coordinator ${claimed} for ${ip}: not confirmed by ${claimed}`);
+          }
+        }
+      }
+      const coordId = coordIp === ip ? id : `${coordIp}:1400`;
+      if (!seen.has(coordId)) {
+        seen.add(coordId);
+        result.push(coordId);
+      }
+    }
+    if (result.length !== deviceIds.length) {
+      sonosLog(`Using coordinators only: ${result.join(', ')} (from ${deviceIds.length} selected)`);
+    }
+    return result.length > 0 ? result : deviceIds;
+  }
+
+  /** Map each member host in a ZoneGroupState document to its group coordinator host. */
+  private parseCoordinatorMap(xml: string): Map<string, string> {
     const ipToCoordinatorIp = new Map<string, string>();
     const zoneGroups = xml.match(/<ZoneGroup[^>]*>[\s\S]*?<\/ZoneGroup>/g);
-    if (!zoneGroups) return deviceIds;
+    if (!zoneGroups) return ipToCoordinatorIp;
 
     for (const g of zoneGroups) {
       const coordUuidMatch = g.match(/Coordinator="(RINCON_[^"]+)"/);
@@ -197,22 +247,7 @@ export class SonosAdapter implements DeviceAdapter {
         }
       }
     }
-
-    const seen = new Set<string>();
-    const result: string[] = [];
-    for (const id of deviceIds) {
-      const ip = id.split(':')[0];
-      const coordIp = ipToCoordinatorIp.get(ip) || ip;
-      const coordId = `${coordIp}:1400`;
-      if (!seen.has(coordId)) {
-        seen.add(coordId);
-        result.push(coordId);
-      }
-    }
-    if (result.length !== deviceIds.length) {
-      sonosLog(`Using coordinators only: ${result.join(', ')} (from ${deviceIds.length} selected)`);
-    }
-    return result.length > 0 ? result : deviceIds;
+    return ipToCoordinatorIp;
   }
 
   private async getZoneGroupState(ip: string): Promise<string | null> {
@@ -347,7 +382,11 @@ export class SonosAdapter implements DeviceAdapter {
       '<EnqueueAsNext>0</EnqueueAsNext>'
     ].join('');
     try {
-      await this.soapRequest(ip, 'AVTransport', 'Stop', '<InstanceID>0</InstanceID>');
+      try {
+        await this.soapRequest(ip, 'AVTransport', 'Stop', '<InstanceID>0</InstanceID>');
+      } catch {
+        // Ignore Stop errors (e.g. already stopped)
+      }
       await this.delay(300);
       try {
         await this.soapRequest(ip, 'AVTransport', 'RemoveAllTracksFromQueue', '<InstanceID>0</InstanceID>');
