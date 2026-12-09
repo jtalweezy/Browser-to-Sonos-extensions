@@ -17,7 +17,7 @@ export class SonosAdapter implements DeviceAdapter {
   readonly type = 'sonos';
   private connectedDevices: Map<string, SonosDeviceInfo> = new Map();
   private streamUrl: string | null = null;
-  /** Hosts that answered the last SSDP search from their own address. */
+  /** Hosts returned by the last SSDP discovery. */
   private discoveredHosts: Set<string> = new Set();
 
   async discover(): Promise<Device[]> {
