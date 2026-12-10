@@ -12,6 +12,10 @@ import { streamLog, websocketLog, transcoderLog, getLogsRaw } from './debug-logg
 const WS_PORT = parseInt(process.env.WS_PORT || '8765', 10);
 const HTTP_STREAM_PORT = parseInt(process.env.HTTP_STREAM_PORT || '8000', 10);
 const API_PORT = parseInt(process.env.API_PORT || '3000', 10);
+// The extension sends one MediaRecorder chunk (~250 ms of Opus) per message,
+// which is a few KB. ws closes the socket with 1009 for anything larger,
+// using the declared frame length, before buffering the body.
+const WS_MAX_MESSAGE_BYTES = 256 * 1024;
 
 const adapters: DeviceAdapter[] = [
   new SonosAdapter(),
@@ -89,7 +93,7 @@ function setupStreamServer(): void {
 }
 
 function setupWebSocket(): void {
-  wss = new WebSocketServer({ port: WS_PORT });
+  wss = new WebSocketServer({ port: WS_PORT, maxPayload: WS_MAX_MESSAGE_BYTES });
   console.log(`WebSocket server on port ${WS_PORT}`);
 
   wss.on('connection', (ws) => {
@@ -124,8 +128,15 @@ function setupWebSocket(): void {
         if (transcoderOk) streamServer?.write(chunk);
       });
 
+      // Stop reading from the socket while the transcoder input is full so a
+      // fast sender cannot grow the input buffer without bound.
+      input.on('drain', () => {
+        if (ws.isPaused) ws.resume();
+      });
+
       ws.on('message', (data: Buffer) => {
-        if (transcoderOk) input.write(data);
+        if (!transcoderOk) return;
+        if (!input.write(data) && !ws.isPaused) ws.pause();
       });
 
       ws.on('close', async () => {
