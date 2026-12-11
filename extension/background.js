@@ -1,4 +1,5 @@
 const OFFSCREEN_DOC_PATH = 'offscreen.html';
+const COMPANION_SECRET_KEY = 'companionSharedSecret';
 
 let offscreenCreated = false;
 let isStreaming = false;
@@ -62,6 +63,16 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       sendResponse({ ok: true });
     })();
     return true;
+  }
+  if (msg.action === 'getCompanionSecret') {
+    chrome.storage.local.get(COMPANION_SECRET_KEY).then((result) => {
+      sendResponse({ secret: (result && result[COMPANION_SECRET_KEY]) || null });
+    });
+    return true;
+  }
+  if (msg.action === 'captureFailed') {
+    isStreaming = false;
+    chrome.runtime.sendMessage({ action: 'streamingStopped', error: msg.error });
   }
   if (msg.action === 'hasOffscreen') {
     chrome.offscreen.hasDocument().then((exists) => {

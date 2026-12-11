@@ -1,5 +1,6 @@
 const API_HOSTS = ['http://127.0.0.1:3000', 'http://localhost:3000'];
 const STREAM_HOSTS = ['http://127.0.0.1:8000', 'http://localhost:8000'];
+const COMPANION_SECRET_STORAGE_KEY = 'companionSharedSecret';
 let API_BASE = API_HOSTS[0];
 
 const statusEl = document.getElementById('status');
@@ -10,6 +11,8 @@ const refreshBtn = document.getElementById('refreshDevices');
 const retryBtn = document.getElementById('retryConnection');
 const streamToSelectedBtn = document.getElementById('streamToSelected');
 const errorEl = document.getElementById('error');
+const secretInput = document.getElementById('companionSecret');
+const saveSecretBtn = document.getElementById('saveCompanionSecret');
 
 let devices = [];
 let selectedDeviceIds = [];
@@ -18,17 +21,65 @@ let lastConnectionError = null;
 let retryTimeoutId = null;
 let retryIntervalId = null;
 let startedStreamingThisSession = false;
+let ffmpegAvailable = true;
 
+function randomNonce() {
+  const bytes = new Uint8Array(16);
+  crypto.getRandomValues(bytes);
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+async function hmacSha256Hex(secret, message) {
+  const encoder = new TextEncoder();
+  const key = await crypto.subtle.importKey(
+    'raw',
+    encoder.encode(secret),
+    { name: 'HMAC', hash: 'SHA-256' },
+    false,
+    ['sign']
+  );
+  const signature = await crypto.subtle.sign('HMAC', key, encoder.encode(message));
+  return Array.from(new Uint8Array(signature), (b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+function constantTimeEqual(a, b) {
+  if (typeof a !== 'string' || typeof b !== 'string' || a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  return diff === 0;
+}
+
+async function readStoredCompanionSecret() {
+  const result = await chrome.storage.local.get(COMPANION_SECRET_STORAGE_KEY);
+  const secret = result && result[COMPANION_SECRET_STORAGE_KEY];
+  return typeof secret === 'string' && secret.length > 0 ? secret : null;
+}
+
+// A peer counts as the companion server only if it proves the per-install secret for a fresh challenge.
 async function checkServerConnection() {
+  const secret = await readStoredCompanionSecret().catch(() => null);
+  if (!secret) {
+    lastConnectionError = 'Enter the companion secret shown in the companion server log, then click Save.';
+    serverOnline = false;
+    return false;
+  }
   for (const base of API_HOSTS) {
     try {
+      const challenge = randomNonce();
       const controller = new AbortController();
       const timeout = setTimeout(() => controller.abort(), 5000);
-      const res = await fetch(`${base}/api/health`, { signal: controller.signal });
+      const res = await fetch(`${base}/api/health`, {
+        signal: controller.signal,
+        headers: { 'X-Companion-Challenge': challenge }
+      });
       clearTimeout(timeout);
-      if (res.ok) {
+      if (!res.ok) continue;
+      const health = await res.json().catch(() => null);
+      const expected = await hmacSha256Hex(secret, challenge);
+      if (health && constantTimeEqual(health.proof, expected)) {
         API_BASE = base;
         serverOnline = true;
+        ffmpegAvailable = health.ffmpegAvailable !== false;
         return true;
       }
     } catch (err) {
@@ -147,13 +198,9 @@ async function fetchDevices() {
   }
   await cleanupStaleCaptureIfNeeded();
   try {
-    const healthRes = await fetch(`${API_BASE}/api/health`).catch(() => null);
-    if (healthRes?.ok) {
-      const health = await healthRes.json();
-      if (health.ffmpegAvailable === false) {
-        errorEl.textContent = 'Server is running but FFmpeg is not installed. Install FFmpeg and add it to PATH.';
-        errorEl.className = 'error';
-      }
+    if (!ffmpegAvailable) {
+      errorEl.textContent = 'Server is running but FFmpeg is not installed. Install FFmpeg and add it to PATH.';
+      errorEl.className = 'error';
     }
     const res = await fetch(`${API_BASE}/api/devices`);
     if (!res.ok) throw new Error('Failed to fetch devices');
@@ -335,10 +382,23 @@ if (retryBtn) {
   });
 }
 streamToSelectedBtn.addEventListener('click', streamToSelected);
+if (saveSecretBtn && secretInput) {
+  saveSecretBtn.addEventListener('click', async () => {
+    const value = secretInput.value.trim();
+    if (!value) {
+      errorEl.textContent = 'Enter the companion secret first.';
+      return;
+    }
+    await chrome.storage.local.set({ [COMPANION_SECRET_STORAGE_KEY]: value });
+    secretInput.value = '';
+    fetchDevices();
+  });
+}
 
 chrome.runtime.onMessage.addListener((msg) => {
   if (msg.action === 'streamingStopped') {
     startedStreamingThisSession = false;
+    if (msg.error) errorEl.textContent = `Streaming stopped: ${msg.error}`;
     statusEl.textContent = 'Idle';
     statusEl.className = 'status idle';
     startBtn.disabled = !serverOnline;
