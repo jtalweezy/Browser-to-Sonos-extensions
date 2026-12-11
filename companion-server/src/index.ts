@@ -1,6 +1,6 @@
 import * as http from 'http';
 import * as os from 'os';
-import { WebSocketServer } from 'ws';
+import { WebSocket, WebSocketServer, RawData } from 'ws';
 import { createTranscoder, checkFfmpegAvailable } from './transcoder';
 import { StreamServer } from './stream-server';
 import { SonosAdapter } from './adapters/sonos/sonos-adapter';
@@ -8,8 +8,19 @@ import { UnifiAdapter } from './adapters/unifi/unifi-adapter';
 import { Device, StreamStatus } from './types';
 import { DeviceAdapter } from './adapters/types';
 import { streamLog, websocketLog, transcoderLog, getLogsRaw } from './debug-logger';
+import {
+  createChallenge,
+  createProof,
+  getSecretPath,
+  isValidChallenge,
+  loadOrCreateSecret,
+  verifyProof
+} from './companion-secret';
 
 const WS_PORT = parseInt(process.env.WS_PORT || '8765', 10);
+// The extension only connects over loopback; binding the exact address keeps other local users from co-binding it.
+const WS_HOST = process.env.WS_HOST || '127.0.0.1';
+const WS_AUTH_TIMEOUT_MS = 5000;
 const HTTP_STREAM_PORT = parseInt(process.env.HTTP_STREAM_PORT || '8000', 10);
 const API_PORT = parseInt(process.env.API_PORT || '3000', 10);
 
@@ -26,6 +37,7 @@ let streamUrl: string | null = null;
 let wsClientCount = 0;
 let sonosDisconnectTimer: ReturnType<typeof setTimeout> | null = null;
 const SONOS_DISCONNECT_GRACE_MS = 8000;
+let companionSecret = '';
 
 function shutdown(): void {
   if (wss) {
@@ -88,78 +100,141 @@ function setupStreamServer(): void {
   });
 }
 
+/**
+ * Mutual challenge-response before any audio is accepted: the client sends
+ * {type:'auth', challenge}, the server answers with its proof and its own
+ * challenge, and the client must answer with a proof for that challenge.
+ */
+function authenticateAudioClient(ws: WebSocket, onAuthenticated: () => void): void {
+  const serverChallenge = createChallenge();
+  let answeredClient = false;
+  const reject = (reason: string) => {
+    clearTimeout(timer);
+    ws.off('message', onAuthMessage);
+    websocketLog(`client rejected: ${reason}`);
+    try {
+      ws.close(1008, 'Authentication failed');
+    } catch {
+      // Ignore if already closed
+    }
+  };
+  const timer = setTimeout(() => reject('authentication timeout'), WS_AUTH_TIMEOUT_MS);
+  const onAuthMessage = (data: RawData, isBinary: boolean) => {
+    if (isBinary) {
+      reject('audio before authentication');
+      return;
+    }
+    let msg: { type?: unknown; challenge?: unknown; proof?: unknown } | null = null;
+    try {
+      msg = JSON.parse(data.toString());
+    } catch {
+      msg = null;
+    }
+    if (!msg || msg.type !== 'auth') {
+      reject('malformed auth message');
+      return;
+    }
+    if (!answeredClient) {
+      if (!isValidChallenge(msg.challenge)) {
+        reject('invalid challenge');
+        return;
+      }
+      answeredClient = true;
+      ws.send(JSON.stringify({
+        type: 'auth',
+        proof: createProof(companionSecret, msg.challenge),
+        challenge: serverChallenge
+      }));
+      return;
+    }
+    if (!verifyProof(companionSecret, serverChallenge, msg.proof)) {
+      reject('invalid client proof');
+      return;
+    }
+    clearTimeout(timer);
+    ws.off('message', onAuthMessage);
+    onAuthenticated();
+  };
+  ws.on('message', onAuthMessage);
+  ws.on('close', () => clearTimeout(timer));
+}
+
 function setupWebSocket(): void {
-  wss = new WebSocketServer({ port: WS_PORT });
-  console.log(`WebSocket server on port ${WS_PORT}`);
+  wss = new WebSocketServer({ host: WS_HOST, port: WS_PORT });
+  console.log(`WebSocket server on ${WS_HOST}:${WS_PORT}`);
 
   wss.on('connection', (ws) => {
-    if (sonosDisconnectTimer) {
-      clearTimeout(sonosDisconnectTimer);
-      sonosDisconnectTimer = null;
-    }
-    wsClientCount++;
-    websocketLog('client connected');
-    let transcoderOk = true;
-    const handleTranscoderError = (err: Error) => {
-      if (!transcoderOk) return;
-      transcoderOk = false;
-      const msg = err.message || String(err);
-      if (msg.includes('ENOENT') || msg.includes('not found') || msg.includes('FFmpeg')) {
-        transcoderLog('FFmpeg not found. Install FFmpeg and add to PATH. Set FFMPEG_PATH if using custom location.', true);
-      } else {
-        transcoderLog(msg, true);
-      }
-      try {
-        ws.close(1011, 'Transcoder failed');
-      } catch {
-        // Ignore if already closed
-      }
-    };
-    try {
-      const { input, output } = createTranscoder();
-      input.on('error', handleTranscoderError);
-      output.on('error', handleTranscoderError);
-
-      output.on('data', (chunk: Buffer) => {
-        if (transcoderOk) streamServer?.write(chunk);
-      });
-
-      ws.on('message', (data: Buffer) => {
-        if (transcoderOk) input.write(data);
-      });
-
-      ws.on('close', async () => {
-        input.end();
-        wsClientCount = Math.max(0, wsClientCount - 1);
-        websocketLog('client disconnected');
-        if (streamUrl && connectedDeviceIds.length > 0 && wsClientCount === 0) {
-          sonosDisconnectTimer = setTimeout(async () => {
-            sonosDisconnectTimer = null;
-            if (wsClientCount === 0 && streamUrl && connectedDeviceIds.length > 0) {
-              for (const adapter of adapters) {
-                await adapter.disconnect();
-              }
-              streamUrl = null;
-              connectedDeviceIds = [];
-              console.log('[stream] Disconnected Sonos (no WebSocket client after grace period)');
-            }
-          }, SONOS_DISCONNECT_GRACE_MS);
-        }
-      });
-
-      ws.on('error', () => {
-        input.destroy();
-      });
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      transcoderLog(`Failed to create transcoder: ${msg}`, true);
-      try {
-        ws.close(1011, 'Transcoder failed: FFmpeg not available');
-      } catch {
-        // Ignore
-      }
-    }
+    authenticateAudioClient(ws, () => handleAudioClient(ws));
   });
+}
+
+function handleAudioClient(ws: WebSocket): void {
+  if (sonosDisconnectTimer) {
+    clearTimeout(sonosDisconnectTimer);
+    sonosDisconnectTimer = null;
+  }
+  wsClientCount++;
+  websocketLog('client connected');
+  let transcoderOk = true;
+  const handleTranscoderError = (err: Error) => {
+    if (!transcoderOk) return;
+    transcoderOk = false;
+    const msg = err.message || String(err);
+    if (msg.includes('ENOENT') || msg.includes('not found') || msg.includes('FFmpeg')) {
+      transcoderLog('FFmpeg not found. Install FFmpeg and add to PATH. Set FFMPEG_PATH if using custom location.', true);
+    } else {
+      transcoderLog(msg, true);
+    }
+    try {
+      ws.close(1011, 'Transcoder failed');
+    } catch {
+      // Ignore if already closed
+    }
+  };
+  try {
+    const { input, output } = createTranscoder();
+    input.on('error', handleTranscoderError);
+    output.on('error', handleTranscoderError);
+
+    output.on('data', (chunk: Buffer) => {
+      if (transcoderOk) streamServer?.write(chunk);
+    });
+
+    ws.on('message', (data: Buffer) => {
+      if (transcoderOk) input.write(data);
+    });
+
+    ws.on('close', async () => {
+      input.end();
+      wsClientCount = Math.max(0, wsClientCount - 1);
+      websocketLog('client disconnected');
+      if (streamUrl && connectedDeviceIds.length > 0 && wsClientCount === 0) {
+        sonosDisconnectTimer = setTimeout(async () => {
+          sonosDisconnectTimer = null;
+          if (wsClientCount === 0 && streamUrl && connectedDeviceIds.length > 0) {
+            for (const adapter of adapters) {
+              await adapter.disconnect();
+            }
+            streamUrl = null;
+            connectedDeviceIds = [];
+            console.log('[stream] Disconnected Sonos (no WebSocket client after grace period)');
+          }
+        }, SONOS_DISCONNECT_GRACE_MS);
+      }
+    });
+
+    ws.on('error', () => {
+      input.destroy();
+    });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    transcoderLog(`Failed to create transcoder: ${msg}`, true);
+    try {
+      ws.close(1011, 'Transcoder failed: FFmpeg not available');
+    } catch {
+      // Ignore
+    }
+  }
 }
 
 function setupApi(): void {
@@ -169,7 +244,7 @@ function setupApi(): void {
 
     if (req.method === 'OPTIONS') {
       res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
-      res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+      res.setHeader('Access-Control-Allow-Headers', 'Content-Type, X-Companion-Challenge');
       res.writeHead(204);
       res.end();
       return;
@@ -268,9 +343,14 @@ function setupApi(): void {
     }
 
     if (path === '/api/health' && req.method === 'GET') {
+      const challenge = req.headers['x-companion-challenge'];
       const ffmpegAvailable = await checkFfmpegAvailable();
+      const body: { ok: boolean; ffmpegAvailable: boolean; proof?: string } = { ok: true, ffmpegAvailable };
+      if (isValidChallenge(challenge)) {
+        body.proof = createProof(companionSecret, challenge);
+      }
       res.writeHead(200);
-      res.end(JSON.stringify({ ok: true, ffmpegAvailable }));
+      res.end(JSON.stringify(body));
       return;
     }
 
@@ -317,6 +397,8 @@ function setupApi(): void {
 async function main(): Promise<void> {
   process.on('SIGTERM', shutdown);
   process.on('SIGINT', shutdown);
+  companionSecret = loadOrCreateSecret();
+  console.log(`Companion secret: ${getSecretPath()} (paste its contents into the extension popup)`);
   setupStreamServer();
   setupWebSocket();
   setupApi();
