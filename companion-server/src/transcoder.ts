@@ -33,9 +33,37 @@ export function createTranscoder(): { input: PassThrough; output: NodeJS.Readabl
     stdio: ['pipe', 'pipe', 'pipe']
   });
 
+  let failed = false;
+  const killFfmpeg = () => {
+    if (ffmpeg.exitCode === null && ffmpeg.signalCode === null) {
+      ffmpeg.kill('SIGKILL');
+    }
+  };
+  // FFmpeg can exit at any time (e.g. on invalid input). Every pipe error and
+  // early exit must end up here so it is reported on `input` instead of being
+  // thrown as an unhandled stream error that would take down the process.
+  const fail = (err: Error) => {
+    if (failed) return;
+    failed = true;
+    input.unpipe(ffmpeg.stdin);
+    ffmpeg.stdin.destroy();
+    killFfmpeg();
+    input.destroy(err);
+  };
+
+  ffmpeg.stdin.on('error', (err: Error) => {
+    fail(new Error(`FFmpeg input pipe failed: ${err.message}`));
+  });
+  ffmpeg.stdout.on('error', (err: Error) => {
+    fail(new Error(`FFmpeg output pipe failed: ${err.message}`));
+  });
+  ffmpeg.stderr.on('error', () => {
+    // stderr is only drained; its failure alone does not affect transcoding.
+  });
+
   input.pipe(ffmpeg.stdin);
 
-  ffmpeg.stderr?.on('data', () => {
+  ffmpeg.stderr.on('data', () => {
     // Suppress stderr; errors surface via handleTranscoderError
   });
 
@@ -43,8 +71,23 @@ export function createTranscoder(): { input: PassThrough; output: NodeJS.Readabl
     const msg = err.code === 'ENOENT'
       ? 'FFmpeg not found. Install FFmpeg and add to PATH, or set FFMPEG_PATH env var.'
       : err.message;
-    input.emit('error', new Error(msg));
+    fail(new Error(msg));
   });
 
-  return { input, output: ffmpeg.stdout! };
+  ffmpeg.on('exit', (code, signal) => {
+    if (failed) return;
+    if (code !== 0) {
+      fail(new Error(`FFmpeg exited with ${code !== null ? `code ${code}` : `signal ${signal}`}`));
+    } else if (!input.writableEnded) {
+      fail(new Error('FFmpeg exited before the audio input ended'));
+    }
+  });
+
+  input.on('close', () => {
+    if (!input.writableFinished) {
+      killFfmpeg();
+    }
+  });
+
+  return { input, output: ffmpeg.stdout };
 }
